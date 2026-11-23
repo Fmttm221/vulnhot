@@ -1,0 +1,192 @@
+// 国内 SRC 上新监控的后端。
+//
+// 设计约束（开源）：采集全部走声明式适配器 ADAPTERS，代码里不放任何个人凭据、
+// 不依赖某台机器的本地状态；需要登录的平台，Cookie 由部署者放进环境变量，
+// 变量名写在适配器的 cookieEnv 上。没有 Cookie 时该适配器跳过并记原因，不影响其他源。
+//
+// 数据流：适配器 fetch → parse 成统一 Item → upsert src_projects → 与库里的对比
+// 产生 src_events（new / changed / gone）→ 页面与 Agent 只读表，不在读者打开页面时联网。
+import type { FastifyInstance } from "fastify";
+import { defineServerModule } from "@aihot/backend/modules";
+import { sql } from "@aihot/backend/db";
+
+const UA = "VulnHOTBot/1.0 (+https://vulnhot.com)";
+
+export interface Item {
+  id: string;
+  name: string;
+  url?: string;
+  rewardMin?: number | null;
+  rewardMax?: number | null;
+  status?: string;
+}
+
+interface Adapter {
+  /** 稳定标识，存进 src_projects.source_key，改名会导致整批重记，不要随意改。 */
+  key: string;
+  platform: string;
+  label: string;
+  /** exclusive=专属SRC，crowdtest=众测，self=厂商自建SRC。 */
+  kind: "exclusive" | "crowdtest" | "self";
+  url: string;
+  method?: "GET" | "POST";
+  body?: Record<string, string>;
+  headers?: Record<string, string>;
+  /** 需要登录的平台：读这个环境变量当 Cookie；未设置则该源跳过。 */
+  cookieEnv?: string;
+  parse: (payload: unknown) => Item[];
+}
+
+function num(v: unknown): number | null {
+  const n = Number(String(v ?? "").trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+// ── 补天：只收专属 SRC。POST /Reward/corps 一次返回全量，不认分页参数。 ────────────────
+const butianExclusive: Adapter = {
+  key: "butian-exclusive",
+  platform: "butian",
+  label: "补天 · 专属SRC",
+  kind: "exclusive",
+  url: "https://www.butian.net/Reward/corps",
+  method: "POST",
+  body: { page: "1", limit: "500" },
+  headers: {
+    "x-requested-with": "XMLHttpRequest",
+    referer: "https://www.butian.net/Reward/plan/2",
+    "content-type": "application/x-www-form-urlencoded",
+  },
+  parse: (payload) => {
+    const list = ((payload as any)?.data?.list ?? []) as any[];
+    return list.map((it) => ({
+      id: String(it.company_id),
+      name: String(it.company_name ?? "").trim(),
+      url: `https://www.butian.net/Company/${it.company_id}`,
+      rewardMin: num(it.min_reward),
+      rewardMax: num(it.max_reward),
+    }));
+  },
+};
+
+// 其余平台按同样形状追加：先验证接口是否匿名可读，再写 parse；
+// 需要登录的（如漏洞盒子的「我的项目」）填 cookieEnv: "SRC_COOKIE_VULBOX"。
+export const ADAPTERS: readonly Adapter[] = [butianExclusive];
+
+async function fetchSource(a: Adapter): Promise<Item[]> {
+  const headers: Record<string, string> = {
+    "user-agent": UA,
+    accept: "application/json, text/plain, */*",
+    ...(a.headers ?? {}),
+  };
+  if (a.cookieEnv) {
+    const cookie = process.env[a.cookieEnv];
+    if (!cookie) throw new Error(`缺少 ${a.cookieEnv}（该源需要登录）`);
+    headers.cookie = cookie;
+  }
+  const res = await fetch(a.url, {
+    method: a.method ?? "GET",
+    headers,
+    body: a.method === "POST" ? new URLSearchParams(a.body ?? {}).toString() : undefined,
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (res.status === 401 || res.status === 403) throw new Error(`HTTP ${res.status}（可能需要更新 Cookie）`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new Error("返回的不是 JSON（多半被引导到登录页或被风控拦截）");
+  }
+  const items = a.parse(payload);
+  if (!items.length) throw new Error("解析到 0 条（接口结构可能变了）");
+  return items;
+}
+
+/** 同步一个适配器：upsert 项目、记录新增与变化、标记本次未见到的为 gone。 */
+export async function syncAdapter(a: Adapter): Promise<{ source: string; total: number; added: number; changed: number; gone: number }> {
+  const items = await fetchSource(a);
+  let added = 0;
+  let changed = 0;
+
+  for (const it of items) {
+    const [prev] = await sql<{ id: number; name: string; reward_min: number | null; reward_max: number | null; status: string }[]>`
+      SELECT id, name, reward_min, reward_max, status FROM src_projects
+      WHERE source_key = ${a.key} AND external_id = ${it.id}`;
+    if (!prev) {
+      const [row] = await sql<{ id: number }[]>`
+        INSERT INTO src_projects (source_key, external_id, name, url, reward_min, reward_max, status, last_seen)
+        VALUES (${a.key}, ${it.id}, ${it.name}, ${it.url ?? null}, ${it.rewardMin ?? null}, ${it.rewardMax ?? null}, ${it.status ?? "open"}, now())
+        ON CONFLICT (source_key, external_id) DO UPDATE SET last_seen = now()
+        RETURNING id`;
+      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${row.id}, 'new', ${sql.json({ name: it.name, reward: [it.rewardMin, it.rewardMax] })})`;
+      added += 1;
+      continue;
+    }
+    const differs = prev.name !== it.name || prev.status !== (it.status ?? "open");
+    await sql`UPDATE src_projects SET name = ${it.name}, url = ${it.url ?? null},
+                reward_min = ${it.rewardMin ?? null}, reward_max = ${it.rewardMax ?? null},
+                status = ${it.status ?? "open"}, last_seen = now(),
+                changed_at = CASE WHEN ${differs} THEN now() ELSE changed_at END
+              WHERE id = ${prev.id}`;
+    if (differs) {
+      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${prev.id}, 'changed', ${sql.json({ before: { name: prev.name }, after: { name: it.name } })})`;
+      changed += 1;
+    }
+  }
+
+  const ids = items.map((i) => i.id);
+  const goneRows = await sql<{ id: number }[]>`
+    UPDATE src_projects SET status = 'gone', changed_at = now()
+    WHERE source_key = ${a.key} AND status <> 'gone' AND NOT (external_id = ANY(${sql.array(ids)}))
+    RETURNING id`;
+  for (const g of goneRows) {
+    await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${g.id}, 'gone', '{}'::jsonb)`;
+  }
+  return { source: a.key, total: items.length, added, changed, gone: goneRows.length };
+}
+
+/** 同步全部启用的适配器；单个源失败不影响其他源。 */
+export async function syncAll(): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  for (const a of ADAPTERS) {
+    try {
+      out[a.key] = await syncAdapter(a);
+    } catch (err) {
+      out[a.key] = { error: (err as Error).message };
+    }
+  }
+  return out;
+}
+
+export const srcIntelServer = defineServerModule({
+  name: "src-intel",
+  schedules: [
+    // 每天 09:05 跑一次：平台项目列表不是实时数据，固定时间扫一遍就够。
+    { name: "src-intel.sync", cron: "5 9 * * *", missed: "once", run: async () => syncAll() },
+  ],
+  http: (app: FastifyInstance) => {
+    app.get("/api/site/src-intel/projects", async (req, reply) => {
+      const q = req.query as { kind?: string; since?: string };
+      const rows = await sql`
+        SELECT p.id, p.source_key, p.external_id, p.name, p.url, p.reward_min, p.reward_max,
+               p.status, p.first_seen, p.last_seen, p.changed_at,
+               (p.first_seen > now() - interval '7 days') AS is_new
+        FROM src_projects p
+        WHERE (${q.kind ?? null}::text IS NULL OR p.source_key LIKE ${"%" + (q.kind ?? "") + "%"})
+        ORDER BY p.first_seen DESC
+        LIMIT 300`;
+      reply.header("cache-control", "public, s-maxage=300, stale-while-revalidate=900");
+      return { count: (rows as unknown[]).length, items: rows };
+    });
+
+    app.get("/api/site/src-intel/events", async (_req, reply) => {
+      const rows = await sql`
+        SELECT e.id, e.kind, e.detail, e.created_at, p.name, p.source_key, p.url
+        FROM src_events e JOIN src_projects p ON p.id = e.project_id
+        ORDER BY e.created_at DESC LIMIT 100`;
+      reply.header("cache-control", "public, s-maxage=120");
+      return { items: rows };
+    });
+  },
+});

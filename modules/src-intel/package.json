@@ -1,0 +1,10 @@
+{
+  "name": "@aihot/src-intel",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./module.ts",
+    "./server": "./server.ts"
+  }
+}

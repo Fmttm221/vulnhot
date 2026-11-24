@@ -19,6 +19,10 @@ export interface Item {
   rewardMin?: number | null;
   rewardMax?: number | null;
   status?: string;
+  /** 平台给的状态原文（如「收录中」「已关闭」），页面直接展示。 */
+  statusText?: string;
+  /** 平台侧情报：简介、变更时间、是否推荐、测试窗口等，原样存 meta。 */
+  meta?: Record<string, unknown>;
 }
 
 interface Adapter {
@@ -58,13 +62,24 @@ const butianExclusive: Adapter = {
   },
   parse: (payload) => {
     const list = ((payload as any)?.data?.list ?? []) as any[];
-    return list.map((it) => ({
-      id: String(it.company_id),
-      name: String(it.company_name ?? "").trim(),
-      url: `https://www.butian.net/Company/${it.company_id}`,
-      rewardMin: num(it.min_reward),
-      rewardMax: num(it.max_reward),
-    }));
+    return list.map((it) => {
+      const open = String(it.service_status ?? "1") === "1";
+      return {
+        id: String(it.company_id),
+        name: String(it.company_name ?? "").trim(),
+        url: `https://www.butian.net/Company/${it.company_id}`,
+        rewardMin: num(it.min_reward),
+        rewardMax: num(it.max_reward),
+        status: open ? "open" : "closed",
+        statusText: open ? "收录中" : "已关闭",
+        meta: {
+          introduce: it.introduce ?? null,
+          changeTime: it.change_time ?? null,
+          recommend: String(it.recommend ?? "0") === "1",
+          testWindow: it.test_window ?? null,
+        },
+      };
+    });
   },
 };
 
@@ -115,22 +130,29 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
       WHERE source_key = ${a.key} AND external_id = ${it.id}`;
     if (!prev) {
       const [row] = await sql<{ id: number }[]>`
-        INSERT INTO src_projects (source_key, external_id, name, url, reward_min, reward_max, status, last_seen)
-        VALUES (${a.key}, ${it.id}, ${it.name}, ${it.url ?? null}, ${it.rewardMin ?? null}, ${it.rewardMax ?? null}, ${it.status ?? "open"}, now())
+        INSERT INTO src_projects (source_key, external_id, name, url, reward_min, reward_max, status, meta, last_seen)
+        VALUES (${a.key}, ${it.id}, ${it.name}, ${it.url ?? null}, ${it.rewardMin ?? null}, ${it.rewardMax ?? null}, ${it.status ?? "open"}, ${sql.json(it.meta ?? {})}, now())
         ON CONFLICT (source_key, external_id) DO UPDATE SET last_seen = now()
         RETURNING id`;
       await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${row.id}, 'new', ${sql.json({ name: it.name, reward: [it.rewardMin, it.rewardMax] })})`;
       added += 1;
       continue;
     }
-    const differs = prev.name !== it.name || prev.status !== (it.status ?? "open");
+    const differs =
+      prev.name !== it.name ||
+      prev.status !== (it.status ?? "open") ||
+      Number(prev.reward_min ?? 0) !== Number(it.rewardMin ?? 0) ||
+      Number(prev.reward_max ?? 0) !== Number(it.rewardMax ?? 0);
     await sql`UPDATE src_projects SET name = ${it.name}, url = ${it.url ?? null},
                 reward_min = ${it.rewardMin ?? null}, reward_max = ${it.rewardMax ?? null},
-                status = ${it.status ?? "open"}, last_seen = now(),
+                status = ${it.status ?? "open"}, meta = ${sql.json(it.meta ?? {})}, last_seen = now(),
                 changed_at = CASE WHEN ${differs} THEN now() ELSE changed_at END
               WHERE id = ${prev.id}`;
     if (differs) {
-      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${prev.id}, 'changed', ${sql.json({ before: { name: prev.name }, after: { name: it.name } })})`;
+      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${prev.id}, 'changed', ${sql.json({
+        before: { name: prev.name, status: prev.status, reward: [prev.reward_min, prev.reward_max] },
+        after: { name: it.name, status: it.status ?? "open", reward: [it.rewardMin ?? null, it.rewardMax ?? null] },
+      })})`;
       changed += 1;
     }
   }
@@ -166,11 +188,21 @@ export const srcIntelServer = defineServerModule({
     { name: "src-intel.sync", cron: "5 9 * * *", missed: "once", run: async () => syncAll() },
   ],
   http: (app: FastifyInstance) => {
+    // 手工触发一次同步（运维用）：带 x-ingest-token 头，值取自 INGEST_TOKEN。
+    app.post("/api/site/src-intel/sync", async (req, reply) => {
+      const token = process.env.INGEST_TOKEN;
+      if (!token || req.headers["x-ingest-token"] !== token) {
+        reply.code(403);
+        return { error: "forbidden" };
+      }
+      return await syncAll();
+    });
+
     app.get("/api/site/src-intel/projects", async (req, reply) => {
       const q = req.query as { kind?: string; since?: string };
       const rows = await sql`
         SELECT p.id, p.source_key, p.external_id, p.name, p.url, p.reward_min, p.reward_max,
-               p.status, p.first_seen, p.last_seen, p.changed_at,
+               p.status, p.meta, p.first_seen, p.last_seen, p.changed_at,
                (p.first_seen > now() - interval '7 days') AS is_new
         FROM src_projects p
         WHERE (${q.kind ?? null}::text IS NULL OR p.source_key LIKE ${"%" + (q.kind ?? "") + "%"})

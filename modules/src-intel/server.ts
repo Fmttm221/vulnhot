@@ -257,7 +257,7 @@ export const srcIntelServer = defineServerModule({
   name: "src-intel",
   schedules: [
     // 补天：专属 SRC 变动慢，每天 09:05 扫一次就够。
-    { name: "src-intel.sync.butian", cron: "5 9 * * *", missed: "once", run: async () => ({ butian: await syncAdapter(butianExclusive) }) },
+    { name: "src-intel.sync.butian", cron: "0 9,15 * * *", missed: "skip", run: async () => ({ butian: await syncAdapter(butianExclusive) }) },
     // 漏洞盒子：项目早上开、中午可能就关，只在 09:00 和 15:00 两个点各看一次；
     // 任一时刻开着就算收录中（syncAdapter 里「只升不降」），晚上开关不管。
     { name: "src-intel.sync.vulbox", cron: "0 9,15 * * *", missed: "skip", run: async () => ({ vulbox: await syncAdapter(vulboxSrc) }) },

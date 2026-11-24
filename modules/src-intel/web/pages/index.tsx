@@ -177,9 +177,8 @@ export default function SrcIntel() {
     indCounts.set(k, (indCounts.get(k) ?? 0) + 1);
   }
   const industries = [...indCounts.entries()].sort((a, b) => b[1] - a[1]);
-  const items = active.key === "self" && ind ? selfAll.filter((p) => (p.meta?.industry ?? "其他") === ind) : selfAll;
+  const items = active.key !== "self" ? raw : ind ? selfAll.filter((p) => (p.meta?.industry ?? "其他") === ind) : selfAll;
   const evs = events.items.filter((e) => !q || e.name.toLowerCase().includes(q.toLowerCase()));
-  const closedCount = byTab("butian").filter((p) => p.status === "closed").length;
 
   return (
     <div className="mx-auto max-w-[var(--page-max-reading)] pb-24">
@@ -187,7 +186,7 @@ export default function SrcIntel() {
       <header className="pt-3">
         <h1 className="text-[24px] font-bold leading-snug text-ink">国内 SRC 情报</h1>
         <p className="mt-1.5 text-[13.5px] leading-relaxed text-ink-3">
-          补天专属 {byTab("butian").length} 个（{closedCount} 个已关闭）· 自建 {byTab("self").length} 个（{byTab("self").filter((p) => p.status === "closed").length} 个已关停）· 每天 09:05 自动同步
+          每天 09:00 与 15:00 各抓取一次
         </p>
       </header>
 

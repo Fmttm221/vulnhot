@@ -16,6 +16,7 @@ interface ProjectMeta {
   recommend?: boolean;
   testWindow?: { status?: string; enabled?: number; start?: string; end?: string } | null;
   hosted?: string | null;
+  pausedToday?: boolean;
   origin?: string | null;
   title?: string | null;
 }
@@ -53,13 +54,13 @@ interface EventRow {
 const TABS = [
   { key: "changes", label: "最新变化", source: null },
   { key: "butian", label: "补天专属", source: "butian-exclusive" },
-  { key: "box", label: "漏洞盒子", source: "box" },
+  { key: "box", label: "漏洞盒子", source: "vulbox-src" },
   { key: "self", label: "自建 SRC", source: "self" },
 ] as const;
 
 const SOURCE_LABEL: Record<string, string> = {
   "butian-exclusive": "补天",
-  box: "漏洞盒子",
+  "vulbox-src": "漏洞盒子",
   self: "自建 SRC",
 };
 
@@ -147,7 +148,8 @@ function fmtTime(iso: string): string {
 
 export default function SrcIntel() {
   const { tab, q, projects, events } = useLoaderData<typeof loader>();
-  const all = projects.items ?? [];
+  // duplicate = 同一厂商也在托管平台上；按用户规则「以托管平台为准」，自建这条不再展示
+  const all = (projects.items ?? []).filter((p) => p.status !== "duplicate");
 
   const visible = all.filter((p) => p.status !== "gone");
   const byTab = (key: string): Project[] => {
@@ -257,6 +259,9 @@ export default function SrcIntel() {
                         {p.name}
                       </a>
                       <span className={"ml-1.5 rounded px-1 py-0.5 text-[10.5px] " + statusClass(p)}>{statusText(p)}</span>
+                      {p.meta?.pausedToday && (
+                        <span className="ml-1 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-3">今日暂停</span>
+                      )}
                       {p.meta?.hosted && (
                         <span className="ml-1 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-3">托管·{p.meta.hosted}</span>
                       )}

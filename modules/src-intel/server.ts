@@ -39,6 +39,8 @@ interface Adapter {
   /** 需要登录的平台：读这个环境变量当 Cookie；未设置则该源跳过。 */
   cookieEnv?: string;
   parse: (payload: unknown) => Item[];
+  /** 列表接口拿不到的字段（例如「暂停中」只印在每个 SRC 页上），在 parse 之后补一次。 */
+  enrich?: (items: Item[]) => Promise<Item[]>;
 }
 
 function num(v: unknown): number | null {
@@ -88,7 +90,63 @@ const butianExclusive: Adapter = {
 
 // 其余平台按同样形状追加：先验证接口是否匿名可读，再写 parse；
 // 需要登录的（如漏洞盒子的「我的项目」）填 cookieEnv: "SRC_COOKIE_VULBOX"。
-export const ADAPTERS: readonly Adapter[] = [butianExclusive];
+// ── 漏洞盒子：企业 SRC 列表。48 个 SRC，列表接口不带「暂停中」，需要逐页看一眼。 ──────
+const vulboxSrc: Adapter = {
+  key: "vulbox-src",
+  platform: "vulbox",
+  label: "漏洞盒子 · 企业SRC",
+  kind: "exclusive",
+  url: "https://vapi.vulbox.com/web/project/enterprise/src?activity=0&order_by=normal&page=1&page_size=200",
+  headers: { origin: "https://src.vulbox.com", referer: "https://src.vulbox.com/" },
+  // 需要登录态：部署者把浏览器里的 cookie 放进 SRC_COOKIE_VULBOX；没配就跳过这个源。
+  cookieEnv: "SRC_COOKIE_VULBOX",
+  parse: (payload) => {
+    const list = ((payload as any)?.data?.data ?? []) as any[];
+    return list.map((it) => {
+      const range = String(it.reward_range ?? "");
+      const [lo, hi] = range.split("~");
+      return {
+        id: String(it.id),
+        name: String(it.task_title ?? "").trim(),
+        url: String(it.task_website || `https://${it.src_url}`),
+        rewardMin: num(lo),
+        rewardMax: num(hi),
+        status: "open",
+        statusText: "收录中",
+        meta: {
+          introduce: it.task_desc ?? null,
+          difficulty: it.difficulty_name ?? null,
+          hosted: "漏洞盒子",
+          srcUrl: it.src_url ?? null,
+          endTime: it.task_etime ?? null,
+        },
+      };
+    });
+  },
+  enrich: async (items) => {
+    // 每个 SRC 页面上如果印着「暂停中」，就把这个项目标成已关闭
+    const out: Item[] = [];
+    for (const it of items) {
+      if (it.url) {
+        try {
+          const res = await fetch(it.url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(12_000) });
+          const html = await res.text();
+          if (html.includes("暂停中")) {
+            // 盒子上的项目早开晚关，切换极频繁：只记「今天暂停」，状态仍是收录中
+            out.push({ ...it, status: "open", meta: { ...(it.meta ?? {}), pausedToday: true } });
+            continue;
+          }
+        } catch {
+          /* 页面打不开就按列表状态走 */
+        }
+      }
+      out.push(it);
+    }
+    return out;
+  },
+};
+
+export const ADAPTERS: readonly Adapter[] = [butianExclusive, vulboxSrc];
 
 async function fetchSource(a: Adapter): Promise<Item[]> {
   const headers: Record<string, string> = {
@@ -123,7 +181,8 @@ async function fetchSource(a: Adapter): Promise<Item[]> {
 
 /** 同步一个适配器：upsert 项目、记录新增与变化、标记本次未见到的为 gone。 */
 export async function syncAdapter(a: Adapter): Promise<{ source: string; total: number; added: number; changed: number; gone: number }> {
-  const items = await fetchSource(a);
+  let items = await fetchSource(a);
+  if (a.enrich) items = await a.enrich(items);
   let added = 0;
   let changed = 0;
 
@@ -143,7 +202,7 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
     }
     const differs =
       prev.name !== it.name ||
-      prev.status !== (it.status ?? "open") ||
+      (a.key !== "vulbox-src" && prev.status !== (it.status ?? "open")) ||
       Number(prev.reward_min ?? 0) !== Number(it.rewardMin ?? 0) ||
       Number(prev.reward_max ?? 0) !== Number(it.rewardMax ?? 0);
     await sql`UPDATE src_projects SET name = ${it.name}, url = ${it.url ?? null},
@@ -151,7 +210,8 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
                 status = ${it.status ?? "open"}, meta = ${sql.json(it.meta ?? {})}, last_seen = now(),
                 changed_at = CASE WHEN ${differs} THEN now() ELSE changed_at END
               WHERE id = ${prev.id}`;
-    if (differs) {
+    // 盒子项目每天开关，这类抖动不算「变化」，不写事件
+    if (differs && a.key !== "vulbox-src") {
       await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${prev.id}, 'changed', ${sql.json({
         before: { name: prev.name, status: prev.status, reward: [prev.reward_min, prev.reward_max] },
         after: { name: it.name, status: it.status ?? "open", reward: [it.rewardMin ?? null, it.rewardMax ?? null] },

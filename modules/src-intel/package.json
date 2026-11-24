@@ -5,6 +5,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./module.ts",
-    "./server": "./server.ts"
+    "./server": "./server.ts",
+    "./web": "./web.tsx"
   }
 }

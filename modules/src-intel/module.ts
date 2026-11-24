@@ -3,5 +3,6 @@ import { defineModule } from "@aihot/contracts/modules";
 
 export const srcIntel = defineModule({
   name: "src-intel",
+  pages: [{ path: "src-intel", file: "./web/pages/index.tsx", id: "src-intel" }],
   apiPaths: [/^\/api\/site\/src-intel\//],
 });

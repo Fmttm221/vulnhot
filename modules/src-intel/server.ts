@@ -9,6 +9,7 @@
 import type { FastifyInstance } from "fastify";
 import { defineServerModule } from "@aihot/backend/modules";
 import { sql } from "@aihot/backend/db";
+import { scanSelf } from "./selfscan.ts";
 
 const UA = "VulnHOTBot/1.0 (+https://vulnhot.com)";
 
@@ -257,10 +258,12 @@ export const srcIntelServer = defineServerModule({
   name: "src-intel",
   schedules: [
     // 补天：专属 SRC 变动慢，每天 09:05 扫一次就够。
-    { name: "src-intel.sync.butian", cron: "0 9,15 * * *", missed: "skip", run: async () => ({ butian: await syncAdapter(butianExclusive) }) },
+    { name: "src-intel.sync.butian", cron: "0 12 * * *", missed: "skip", run: async () => ({ butian: await syncAdapter(butianExclusive) }) },
     // 漏洞盒子：项目早上开、中午可能就关，只在 09:00 和 15:00 两个点各看一次；
     // 任一时刻开着就算收录中（syncAdapter 里「只升不降」），晚上开关不管。
     { name: "src-intel.sync.vulbox", cron: "0 9,15 * * *", missed: "skip", run: async () => ({ vulbox: await syncAdapter(vulboxSrc) }) },
+    // 自建 SRC：凌晨 0 点复检 + 发现（品牌池每天轮 20 个）
+    { name: "src-intel.self.scan", cron: "0 0 * * *", missed: "skip", run: async () => scanSelf() },
   ],
   http: (app: FastifyInstance) => {
     // 手工触发一次同步（运维用）：带 x-ingest-token 头，值取自 INGEST_TOKEN。

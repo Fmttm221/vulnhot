@@ -48,14 +48,15 @@ export async function judgePause(
       promptVersion: PROMPT_VERSION,
       system: `你是漏洞赏金平台的情报分析员。用户给你一个安全应急响应中心（SRC）页面上的文字。
 判断该 SRC **当前**是否停止接收漏洞。
-只有明确表示暂停接收、停止运营、关停，才算 paused=true。
-以下都不算：暂停某一条业务线/某个域名、临时维护若干天、停止收录低危、停止接收某一类漏洞、协议里的"停止使用"。
+只有明确表示暂停接收、停止运营、关停，且**当前仍处于暂停期**，才算 paused=true。
+必须先把公告里的日期区间和"今天"比较：区间已经结束（例如"8月14日到8月31日维护"而今天是 11 月）→ 一律 false。
+以下都不算：暂停某一条业务线/某个域名、临时维护若干天且已结束、停止收录低危、停止接收某一类漏洞、协议里的"停止使用"。
 看不出当前状态时 paused 给 "unsure"。`,
-      user: `SRC：${name}\nURL：${url}\n页面文字（截断）：\n${htmlToText(text).slice(0, 4000)}`,
+      user: `今天：${new Date().toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}\nSRC：${name}\nURL：${url}\n页面文字（截断）：\n${htmlToText(text).slice(0, 4000)}`,
       schema: PauseSchema,
       temperature: 0,
       maxTokens: 900,
-      timeoutMs: 40_000,
+      timeoutMs: 90_000,
     });
     return {
       paused: truthy(res.data.paused),
@@ -63,8 +64,20 @@ export async function judgePause(
       reason: res.data.reason ?? "",
     };
   } catch (e) {
-    console.error("[src-intel] judgePause failed:", (e as Error)?.message);
-    return null;
+    // 网关忙的时候会超时：隔 3 秒重试一次，仍失败才放弃
+    try {
+      await new Promise((r) => setTimeout(r, 3000));
+      const res = await chatJson({
+        model: MODEL, purpose: "src-intel.pause", subject: `src:${url}`, promptVersion: PROMPT_VERSION,
+        system: `你是漏洞赏金平台的情报分析员。判断该 SRC 当前是否停止接收漏洞。只输出 JSON：{"paused": true|false|"unsure", "reason": "简短理由"}`,
+        user: `SRC：${name}\nURL：${url}\n页面文字：\n${htmlToText(text).slice(0, 4000)}`,
+        schema: PauseSchema, temperature: 0, maxTokens: 900, timeoutMs: 90_000,
+      });
+      return { paused: truthy(res.data.paused), scope: res.data.scope ?? "", reason: res.data.reason ?? "" };
+    } catch (e2) {
+      console.error("[src-intel] judgePause failed twice:", (e2 as Error)?.message);
+      return null;
+    }
   }
 }
 
@@ -95,7 +108,7 @@ vendor 写成品牌简称（如「追觅科技」），不要带「安全应急�
       schema: SrcSchema,
       temperature: 0,
       maxTokens: 900,
-      timeoutMs: 40_000,
+      timeoutMs: 90_000,
     });
     return {
       isSrc: truthy(res.data.is_src),

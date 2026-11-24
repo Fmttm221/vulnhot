@@ -5,6 +5,7 @@
 import { z } from "zod";
 import { sql } from "@aihot/backend/db";
 import { judgeSrc, judgePause } from "./judge.ts";
+import { deepScan } from "./deepscan.ts";
 import { chatJson } from "@aihot/backend/providers/llm";
 
 const UA = { "user-agent": "VulnHOTBot/1.0 (+https://vulnhot.com)" };
@@ -178,8 +179,10 @@ async function discover(): Promise<{ probed: number; added: number }> {
   return { probed: slice.length, added };
 }
 
-export async function scanSelf(): Promise<{ recheck: unknown; discover: unknown }> {
+export async function scanSelf(): Promise<{ recheck: unknown; discover: unknown; deep: unknown }> {
   const recheckRes = await recheck();
   const discoverRes = await discover();
-  return { recheck: recheckRes, discover: discoverRes };
+  // 深扫：翻公告列表和正文，交给模型判断是否停运（覆盖首页看不到的停运公告）
+  const deepRes = await deepScan({ limit: 150 });
+  return { recheck: recheckRes, discover: discoverRes, deep: { scanned: (deepRes as any).scanned, closed: (deepRes as any).closed } };
 }

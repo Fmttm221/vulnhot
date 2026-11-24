@@ -70,11 +70,12 @@ export async function loader({ request }: { request: Request }) {
   const url = new URL(request.url);
   const tab = url.searchParams.get("tab") ?? "changes";
   const q = (url.searchParams.get("q") ?? "").trim();
+  const ind = (url.searchParams.get("ind") ?? "").trim();
   const projects = await apiGet<{ count: number; items: Project[] }>("/api/site/src-intel/projects", { signal: request.signal })
     .catch(() => ({ count: 0, items: [] as Project[] }));
   const events = await apiGet<{ items: EventRow[] }>("/api/site/src-intel/events", { signal: request.signal })
     .catch(() => ({ items: [] as EventRow[] }));
-  return cachedPage(120, { tab, q, projects, events });
+  return cachedPage(120, { tab, q, ind, projects, events });
 }
 
 export function meta() {
@@ -149,7 +150,7 @@ function fmtTime(iso: string): string {
 }
 
 export default function SrcIntel() {
-  const { tab, q, projects, events } = useLoaderData<typeof loader>();
+  const { tab, q, ind, projects, events } = useLoaderData<typeof loader>();
   // duplicate = 同一厂商也在托管平台上；按用户规则「以托管平台为准」，自建这条不再展示
   const all = (projects.items ?? []).filter((p) => p.status !== "duplicate");
 
@@ -163,16 +164,20 @@ export default function SrcIntel() {
   };
   const match = (p: Project) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || (p.meta?.introduce ?? "").toLowerCase().includes(q.toLowerCase());
 
-  const counts: Record<string, number> = { changes: events.items.length };
+  const counts: Record<string, number> = { changes: Math.min(events.items.length, 20) };
   for (const t of TABS) if (t.source) counts[t.key] = byTab(t.key).length;
 
   const active = TABS.find((t) => t.key === tab) ?? TABS[0];
   const raw = active.source ? byTab(active.key).filter(match) : [];
-  // 自建按行业分组：先按行业名，再按公司名
-  const items =
-    active.key === "self"
-      ? raw.slice().sort((a, b) => (a.meta?.industry ?? "其他").localeCompare(b.meta?.industry ?? "其他") || a.name.localeCompare(b.name))
-      : raw;
+  const selfAll = active.key === "self" ? raw : [];
+  // 行业做成子模块：算每个行业的条数，点哪个就看哪个
+  const indCounts = new Map<string, number>();
+  for (const p of selfAll) {
+    const k = p.meta?.industry ?? "其他";
+    indCounts.set(k, (indCounts.get(k) ?? 0) + 1);
+  }
+  const industries = [...indCounts.entries()].sort((a, b) => b[1] - a[1]);
+  const items = active.key === "self" && ind ? selfAll.filter((p) => (p.meta?.industry ?? "其他") === ind) : selfAll;
   const evs = events.items.filter((e) => !q || e.name.toLowerCase().includes(q.toLowerCase()));
   const closedCount = byTab("butian").filter((p) => p.status === "closed").length;
 
@@ -205,9 +210,32 @@ export default function SrcIntel() {
         })}
       </nav>
 
+      {active.key === "self" && (
+        <nav className="mt-2 flex gap-1.5 overflow-x-auto pb-1">
+          {[{ name: "", n: selfAll.length }, ...industries.map(([name, n]) => ({ name, n }))].map((it) => {
+            const on = (ind || "") === it.name;
+            return (
+              <Link
+                key={it.name || "all"}
+                to={`/src-intel?tab=self${it.name ? `&ind=${encodeURIComponent(it.name)}` : ""}${q ? `&q=${encodeURIComponent(q)}` : ""}`}
+                preventScrollReset
+                className={
+                  "shrink-0 rounded-full border px-2.5 py-1 text-[12px] " +
+                  (on ? "border-ink bg-ink text-bg" : "border-line text-ink-2")
+                }
+              >
+                {it.name || "全部"}
+                <span className={"ml-1 text-[11px] " + (on ? "text-bg/70" : "text-ink-3")}>{it.n}</span>
+              </Link>
+            );
+          })}
+        </nav>
+      )}
+
       {active.key !== "changes" && (
         <form action="/src-intel" method="get" className="mt-3 flex gap-2">
           <input type="hidden" name="tab" value={tab} />
+          {ind && <input type="hidden" name="ind" value={ind} />}
           <input
             type="search"
             name="q"
@@ -227,7 +255,7 @@ export default function SrcIntel() {
             <p className="mt-6 text-[13px] text-ink-3">还没有变化记录。每次同步会把新增、下线、状态或赏金变动记在这里。</p>
           ) : (
             <ul className="divide-y divide-line">
-              {evs.slice(0, 30).map((e) => {
+              {evs.slice(0, 20).map((e) => {
                 const summary = changeSummary(e);
                 return (
                   <li key={e.id} className="py-3">
@@ -258,14 +286,8 @@ export default function SrcIntel() {
             {items.map((p, i) => {
               const rw = rewardText(p.reward_min, p.reward_max);
               const intro = p.meta?.introduce ?? "";
-              const ind = p.meta?.industry ?? "其他";
-              const prevInd = i > 0 ? items[i - 1].meta?.industry ?? "其他" : "";
-              const showHeader = active.key === "self" && ind !== prevInd;
               return (
                 <Fragment key={`${p.source_key}-${p.external_id}`}>
-                {showHeader && (
-                  <li className="pt-5 pb-1 text-[12px] font-semibold tracking-wide text-ink-3">{ind}</li>
-                )}
                 <li className="py-3">
                   <div className="flex items-baseline justify-between gap-3">
                     <span className="min-w-0">

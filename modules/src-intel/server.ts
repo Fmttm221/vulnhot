@@ -9,6 +9,7 @@
 import type { FastifyInstance } from "fastify";
 import { defineServerModule } from "@aihot/backend/modules";
 import { sql } from "@aihot/backend/db";
+import { judgePause } from "./judge.ts";
 import { scanSelf } from "./selfscan.ts";
 
 const UA = "VulnHOTBot/1.0 (+https://vulnhot.com)";
@@ -132,7 +133,9 @@ const vulboxSrc: Adapter = {
         try {
           const res = await fetch(it.url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(12_000) });
           const html = await res.text();
-          const paused = html.includes("暂停中");
+          // 盒子页面上的「暂停中」可能是别的项目的角标，交给模型按整页文字判断
+          const j = await judgePause(String(it.name ?? ""), it.url ?? "", html.slice(0, 40_000));
+          const paused = j?.paused ?? html.includes("暂停中");
           const at = new Date().toISOString();
           out.push({
             ...it,

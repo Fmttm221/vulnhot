@@ -4,6 +4,7 @@
 // 开源考虑：品牌表写在代码里，不依赖任何个人凭据；抓不到的站点只是跳过，不影响其他条目。
 import { z } from "zod";
 import { sql } from "@aihot/backend/db";
+import { judgeSrc, judgePause } from "./judge.ts";
 import { chatJson } from "@aihot/backend/providers/llm";
 
 const UA = { "user-agent": "VulnHOTBot/1.0 (+https://vulnhot.com)" };
@@ -64,36 +65,10 @@ async function get(url: string, ms = 12_000): Promise<{ status: number; body: st
 
 /** 复检：状态翻转写事件；抓不到（超时/5xx）保持原状态，避免误判成关闭。 */
 
-/** 关键词命不准的时候交给模型判：只回答「是否暂停接收漏洞」。 */
-// 模型可能答 true/false，也可能答 "yes"/"暂停"，都用宽松 schema 接住再归一化
-const PauseSchema = z.object({
-  paused: z.union([z.boolean(), z.string()]).optional(),
-  is_paused: z.union([z.boolean(), z.string()]).optional(),
-  answer: z.union([z.boolean(), z.string()]).optional(),
-  reason: z.string().max(300).optional(),
-}).partial();
-
-function normalizeVerdict(v: boolean | string): "yes" | "no" | "unsure" {
-  if (v === true) return "yes";
-  if (v === false) return "no";
-  const t = String(v).trim().toLowerCase();
-  if (["yes", "true", "是", "暂停", "paused", "stopped"].includes(t)) return "yes";
-  if (["no", "false", "否", "没暂停", "running", "active"].includes(t)) return "no";
-  return "unsure";
-}
-
 const PAUSE_SYSTEM = `你是漏洞赏金平台的情报分析员。用户给你一个安全应急响应中心（SRC）页面上的文字片段。判断该 SRC **当前**是否「暂停/停止接收漏洞」。
 只有明确表示暂停接收、停止运营、关停，才算 yes。
 以下都不算：暂停某一条业务线/某个域名、临时维护若干天、停止收录低危、停止接收某类漏洞、协议里的"停止使用"。
 信息不足或看不出当前状态，给 unsure。`;
-
-/** 页面文字里挑一段最有信息量的片段交给模型，别把整页塞进去。 */
-function pauseSnippet(text: string): string {
-  const m = PAUSE_HINT.exec(text);
-  if (!m) return text.slice(0, 1500);
-  const start = Math.max(0, m.index - 400);
-  return text.slice(start, m.index + 900);
-}
 
 async function llmPaused(name: string, url: string, text: string): Promise<{ paused: string; reason: string }> {
   try {
@@ -128,8 +103,7 @@ async function recheck(): Promise<{ checked: number; closed: number; reopened: n
     ORDER BY last_seen ASC NULLS FIRST LIMIT 60`;
   let closed = 0;
   let reopened = 0;
-  let llmUsed = 0;
-  const LLM_BUDGET = 8; // 一次巡检最多问 8 次模型，防止页面大面积改版时刷爆额度
+  let llmUsed = 0; // 仅用于统计，不做上限
   for (const r of rows) {
     const res = await get(r.url!);
     if (!res || res.status >= 500) continue;
@@ -138,15 +112,17 @@ async function recheck(): Promise<{ checked: number; closed: number; reopened: n
     let hint = !paused && PAUSE_HINT.test(text);
     let verdict = "";
     // 关键词只给出「可疑」时，交给模型确认；确认是暂停才关停
-    if (!paused && hint && llmUsed < LLM_BUDGET) {
+    if (!paused && hint) {
       llmUsed += 1;
-      const v = await llmPaused(r.name, r.url!, text);
-      verdict = `${v.paused}:${v.reason}`.slice(0, 160);
-      if (v.paused === "yes") {
-        paused = true;
-        hint = false;
-      } else if (v.paused === "no") {
-        hint = false;
+      const v = await judgePause(r.name, r.url!, text);
+      if (v) {
+        verdict = `${v.paused === null ? "unsure" : v.paused ? "yes" : "no"}:${v.reason}`.slice(0, 200);
+        if (v.paused === true) {
+          paused = true;
+          hint = false;
+        } else if (v.paused === false) {
+          hint = false;
+        }
       }
     }
     // 只自动关停，不自动恢复：页面抓不到停运公告不代表又开了，恢复要靠人工
@@ -182,15 +158,19 @@ async function discover(): Promise<{ probed: number; added: number }> {
       const res = await get(url, 8_000);
       if (!res || res.status >= 400) continue;
       const head = res.body.slice(0, 60_000);
-      if (!(SRCKEY.test(head) || PAUSE.test(head))) continue;
+      const j = await judgeSrc(`${sub}.${domain}`, head);
+      const isSrc = j?.isSrc ?? (SRCKEY.test(head) || PAUSE.test(head));
+      if (!isSrc) continue;
+      const vendor = (j?.vendor || name).trim();
+      const industry = (j?.industry || industryOf(name, domain)).trim();
       const [row] = await sql<{ id: number }[]>`
         INSERT INTO src_projects (source_key, external_id, name, url, status, meta, first_seen, last_seen)
-        VALUES ('self', ${`${sub}.${domain}`}, ${`${name}安全应急响应中心`}, ${url}, 'open',
-                ${sql.json({ origin: "self-scan", industry: industryOf(name, domain), probeAt: new Date().toISOString() })},
+        VALUES ('self', ${`${sub}.${domain}`}, ${`${vendor}安全应急响应中心`}, ${url}, 'open',
+                ${sql.json({ origin: "self-scan", industry, probeAt: new Date().toISOString() })},
                 now(), now())
         ON CONFLICT (source_key, external_id) DO UPDATE SET last_seen = now()
         RETURNING id`;
-      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${row.id}, 'new', ${sql.json({ name: `${name}安全应急响应中心`, url, origin: "self-scan" })})`;
+      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${row.id}, 'new', ${sql.json({ name: `${vendor}安全应急响应中心`, url, origin: "self-scan" })})`;
       added += 1;
       break;
     }

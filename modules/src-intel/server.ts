@@ -60,6 +60,9 @@ const butianExclusive: Adapter = {
     referer: "https://www.butian.net/Reward/plan/2",
     "content-type": "application/x-www-form-urlencoded",
   },
+  // 登录态会多返回几条（未登录 34 条、登录后 38 条：华住酒店/58到家等只对已登录白帽子可见）。
+  // 开源部署不放凭据：没配这个变量就退回匿名抓取，少了这几条但不影响运行。
+  cookieEnv: "SRC_COOKIE_BUTIAN",
   parse: (payload) => {
     const list = ((payload as any)?.data?.list ?? []) as any[];
     return list.map((it) => {
@@ -95,8 +98,8 @@ async function fetchSource(a: Adapter): Promise<Item[]> {
   };
   if (a.cookieEnv) {
     const cookie = process.env[a.cookieEnv];
-    if (!cookie) throw new Error(`缺少 ${a.cookieEnv}（该源需要登录）`);
-    headers.cookie = cookie;
+    if (cookie) headers.cookie = cookie;
+    else console.warn(`[src-intel] ${a.key}: 未配置 ${a.cookieEnv}，按匿名抓取（条数会少几条）`);
   }
   const res = await fetch(a.url, {
     method: a.method ?? "GET",

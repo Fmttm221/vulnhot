@@ -15,6 +15,9 @@ interface ProjectMeta {
   changeTime?: string | null;
   recommend?: boolean;
   testWindow?: { status?: string; enabled?: number; start?: string; end?: string } | null;
+  hosted?: string | null;
+  origin?: string | null;
+  title?: string | null;
 }
 
 interface Project {
@@ -85,10 +88,24 @@ function rewardText(min: number | null, max: number | null): string | null {
   return `¥${f(min)}–${f(max)}`;
 }
 
+/** 0=收录中 1=待确认 2=连不上 3=已关闭：越小越靠前 */
+function rank(p: Project): number {
+  if (p.status === "open") return 0;
+  if (p.status === "suspect") return 1;
+  if (p.status === "unknown") return 2;
+  return 3;
+}
+
+/** 活跃度：平台侧最近更新时间 > 我们自己检测到的变更时间 > 首次收录时间 */
+function activity(p: Project): string {
+  return (p.meta?.changeTime ?? p.changed_at ?? p.first_seen ?? "").replace(" ", "T");
+}
+
 function statusText(p: Project): string {
   if (p.status === "closed") return "已关闭";
   if (p.status === "gone") return "已下架";
   if (p.status === "suspect") return "待确认";
+  if (p.status === "unknown") return "连不上";
   return "收录中";
 }
 
@@ -137,9 +154,8 @@ export default function SrcIntel() {
     const t = TABS.find((x) => x.key === key);
     if (!t || !t.source) return [];
     // 已关停的也留着（网易这类可能哪天复活），只是排到后面并用「已关闭」标注
-    return visible
-      .filter((p) => p.source_key === t.source)
-      .sort((a, b) => (a.status === "closed" ? 1 : 0) - (b.status === "closed" ? 1 : 0));
+    // 活跃度排序：收录中按平台/自身最近更新时间倒序，待确认次之，连不上再次之，已关闭垫底
+    return visible.filter((p) => p.source_key === t.source).slice().sort((a, b) => rank(a) - rank(b) || activity(b).localeCompare(activity(a)));
   };
   const match = (p: Project) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || (p.meta?.introduce ?? "").toLowerCase().includes(q.toLowerCase());
 
@@ -241,6 +257,9 @@ export default function SrcIntel() {
                         {p.name}
                       </a>
                       <span className={"ml-1.5 rounded px-1 py-0.5 text-[10.5px] " + statusClass(p)}>{statusText(p)}</span>
+                      {p.meta?.hosted && (
+                        <span className="ml-1 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-3">托管·{p.meta.hosted}</span>
+                      )}
                     </span>
                     {rw && <span className="shrink-0 text-[12px] text-ink-3">{rw}</span>}
                   </div>

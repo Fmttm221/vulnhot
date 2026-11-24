@@ -136,8 +136,10 @@ export default function SrcIntel() {
   const byTab = (key: string): Project[] => {
     const t = TABS.find((x) => x.key === key);
     if (!t || !t.source) return [];
-    // 自建 SRC 关停的直接从清单里去掉（补天保留，因为「已关闭」本身就是要看的情报）
-    return visible.filter((p) => p.source_key === t.source && (t.source !== "self" || p.status !== "closed"));
+    // 已关停的也留着（网易这类可能哪天复活），只是排到后面并用「已关闭」标注
+    return visible
+      .filter((p) => p.source_key === t.source)
+      .sort((a, b) => (a.status === "closed" ? 1 : 0) - (b.status === "closed" ? 1 : 0));
   };
   const match = (p: Project) => !q || p.name.toLowerCase().includes(q.toLowerCase()) || (p.meta?.introduce ?? "").toLowerCase().includes(q.toLowerCase());
 
@@ -155,7 +157,7 @@ export default function SrcIntel() {
       <header className="pt-3">
         <h1 className="text-[24px] font-bold leading-snug text-ink">国内 SRC 情报</h1>
         <p className="mt-1.5 text-[13.5px] leading-relaxed text-ink-3">
-          补天专属 {byTab("butian").length} 个（其中 {closedCount} 个已关闭）· 自建 {byTab("self").length} 个 · 每天 09:05 自动同步
+          补天专属 {byTab("butian").length} 个（{closedCount} 个已关闭）· 自建 {byTab("self").length} 个（{byTab("self").filter((p) => p.status === "closed").length} 个已关停）· 每天 09:05 自动同步
         </p>
       </header>
 

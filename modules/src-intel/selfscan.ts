@@ -2,7 +2,9 @@
 //  1) 复检：把库里每个自建入口再抓一遍，公告/首页出现「暂停中/暂停接收」就置为已关闭，恢复就翻回收录中；
 //  2) 发现：每天轮一批品牌词，探 security./src./psirt. 子域，撞到新的 SRC 就入库。
 // 开源考虑：品牌表写在代码里，不依赖任何个人凭据；抓不到的站点只是跳过，不影响其他条目。
+import { z } from "zod";
 import { sql } from "@aihot/backend/db";
+import { chatJson } from "@aihot/backend/providers/llm";
 
 const UA = { "user-agent": "VulnHOTBot/1.0 (+https://vulnhot.com)" };
 // 强信号才自动关停；「暂停XX业务」「维护暂停」这类只记提示，不动状态
@@ -61,6 +63,63 @@ async function get(url: string, ms = 12_000): Promise<{ status: number; body: st
 }
 
 /** 复检：状态翻转写事件；抓不到（超时/5xx）保持原状态，避免误判成关闭。 */
+
+/** 关键词命不准的时候交给模型判：只回答「是否暂停接收漏洞」。 */
+// 模型可能答 true/false，也可能答 "yes"/"暂停"，都用宽松 schema 接住再归一化
+const PauseSchema = z.object({
+  paused: z.union([z.boolean(), z.string()]).optional(),
+  is_paused: z.union([z.boolean(), z.string()]).optional(),
+  answer: z.union([z.boolean(), z.string()]).optional(),
+  reason: z.string().max(300).optional(),
+}).partial();
+
+function normalizeVerdict(v: boolean | string): "yes" | "no" | "unsure" {
+  if (v === true) return "yes";
+  if (v === false) return "no";
+  const t = String(v).trim().toLowerCase();
+  if (["yes", "true", "是", "暂停", "paused", "stopped"].includes(t)) return "yes";
+  if (["no", "false", "否", "没暂停", "running", "active"].includes(t)) return "no";
+  return "unsure";
+}
+
+const PAUSE_SYSTEM = `你是漏洞赏金平台的情报分析员。用户给你一个安全应急响应中心（SRC）页面上的文字片段。判断该 SRC **当前**是否「暂停/停止接收漏洞」。
+只有明确表示暂停接收、停止运营、关停，才算 yes。
+以下都不算：暂停某一条业务线/某个域名、临时维护若干天、停止收录低危、停止接收某类漏洞、协议里的"停止使用"。
+信息不足或看不出当前状态，给 unsure。`;
+
+/** 页面文字里挑一段最有信息量的片段交给模型，别把整页塞进去。 */
+function pauseSnippet(text: string): string {
+  const m = PAUSE_HINT.exec(text);
+  if (!m) return text.slice(0, 1500);
+  const start = Math.max(0, m.index - 400);
+  return text.slice(start, m.index + 900);
+}
+
+async function llmPaused(name: string, url: string, text: string): Promise<{ paused: string; reason: string }> {
+  try {
+    // 站点模型注册表里只有 "default"（读 LLM_MODEL 环境变量），别再传具体模型名
+    const model = "default";
+    const res = await chatJson({
+      model,
+      purpose: "src-intel.pause",
+      subject: url,
+      promptVersion: "v1",
+      system: PAUSE_SYSTEM,
+      user: `SRC：${name}\nURL：${url}\n页面文字：\n${pauseSnippet(text)}`,
+      schema: PauseSchema,
+      temperature: 0,
+      maxTokens: 900,
+      timeoutMs: 30_000,
+    });
+    const d = res.data as { paused?: boolean | string; is_paused?: boolean | string; answer?: boolean | string; reason?: string };
+    const raw = d.paused ?? d.is_paused ?? d.answer;
+    return { paused: raw === undefined ? "unsure" : normalizeVerdict(raw), reason: d.reason ?? "" };
+  } catch (e) {
+    console.error("[selfscan] llm error:", (e as Error)?.message);
+    return { paused: "unsure", reason: "llm-error" };
+  }
+}
+
 async function recheck(): Promise<{ checked: number; closed: number; reopened: number }> {
   const rows = await sql<{ id: number; external_id: string; name: string; url: string | null; status: string }[]>`
     SELECT id, external_id, name, url, status FROM src_projects
@@ -69,20 +128,35 @@ async function recheck(): Promise<{ checked: number; closed: number; reopened: n
     ORDER BY last_seen ASC NULLS FIRST LIMIT 60`;
   let closed = 0;
   let reopened = 0;
+  let llmUsed = 0;
+  const LLM_BUDGET = 8; // 一次巡检最多问 8 次模型，防止页面大面积改版时刷爆额度
   for (const r of rows) {
     const res = await get(r.url!);
     if (!res || res.status >= 500) continue;
     const text = res.body.slice(0, 80_000);
-    const paused = PAUSE.test(text);
-    const hint = !paused && PAUSE_HINT.test(text);
+    let paused = PAUSE.test(text);
+    let hint = !paused && PAUSE_HINT.test(text);
+    let verdict = "";
+    // 关键词只给出「可疑」时，交给模型确认；确认是暂停才关停
+    if (!paused && hint && llmUsed < LLM_BUDGET) {
+      llmUsed += 1;
+      const v = await llmPaused(r.name, r.url!, text);
+      verdict = `${v.paused}:${v.reason}`.slice(0, 160);
+      if (v.paused === "yes") {
+        paused = true;
+        hint = false;
+      } else if (v.paused === "no") {
+        hint = false;
+      }
+    }
     // 只自动关停，不自动恢复：页面抓不到停运公告不代表又开了，恢复要靠人工
     const next = paused ? "closed" : r.status;
     if (next === r.status) {
-      await sql`UPDATE src_projects SET last_seen = now(), meta = COALESCE(meta,'{}'::jsonb) || ${sql.json({ probeAt: new Date().toISOString() })} WHERE id = ${r.id}`;
+      await sql`UPDATE src_projects SET last_seen = now(), meta = COALESCE(meta,'{}'::jsonb) || ${sql.json({ probeAt: new Date().toISOString(), ...(hint ? { pauseHint: true } : {}), ...(verdict ? { llmVerdict: verdict } : {}) })} WHERE id = ${r.id}`;
       continue;
     }
     await sql`UPDATE src_projects SET status = ${next}, last_seen = now(),
-                 changed_at = now(), meta = COALESCE(meta,'{}'::jsonb) || ${sql.json({ probeAt: new Date().toISOString() })}
+                 changed_at = now(), meta = COALESCE(meta,'{}'::jsonb) || ${sql.json({ probeAt: new Date().toISOString(), ...(hint ? { pauseHint: true } : {}), ...(verdict ? { llmVerdict: verdict } : {}) })}
                WHERE id = ${r.id}`;
     await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${r.id}, 'changed', ${sql.json({
       before: { name: r.name, status: r.status },
@@ -91,7 +165,7 @@ async function recheck(): Promise<{ checked: number; closed: number; reopened: n
     if (next === "closed") closed += 1;
     else reopened += 1;
   }
-  return { checked: rows.length, closed, reopened };
+  return { checked: rows.length, closed, reopened, llmCalls: llmUsed };
 }
 
 /** 发现：按天轮换取一批品牌，探子域，命中即入库。 */

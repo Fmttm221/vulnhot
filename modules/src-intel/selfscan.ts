@@ -101,6 +101,8 @@ async function recheck(): Promise<{ checked: number; closed: number; reopened: n
     SELECT id, external_id, name, url, status FROM src_projects
     WHERE source_key = 'self' AND status IN ('open', 'closed') AND url IS NOT NULL
       AND COALESCE(meta->>'manual', 'false') <> 'true'
+      -- 人工/公告判定过的（有关闭、暂停、停运、无法登入等理由）永不参与自动改判
+      AND COALESCE(meta->>'manual_reason', '') !~ '(关闭|暂停|停运|无法登入|托管)'
     ORDER BY last_seen ASC NULLS FIRST LIMIT 60`;
   let closed = 0;
   let reopened = 0;

@@ -1,6 +1,7 @@
 // /src-intel：国内 SRC 情报。按平台分标签（最新变化 / 补天专属 / 漏洞盒子 / 自建 SRC），
 // ?tab= 切页、?q= 站内搜；补天条目直接展示平台侧情报（收录中/已关闭、简介、变更时间），
 // 不显示「收录时间」这种对判断没用的字段。所有外链新开标签页。
+import { Fragment } from "react";
 import { Link, useLoaderData } from "react-router";
 import { apiGet, cachedPage, pageHeaders } from "@aihot/web/lib/api.server";
 import { pageMeta } from "@aihot/web/lib/seo";
@@ -166,7 +167,12 @@ export default function SrcIntel() {
   for (const t of TABS) if (t.source) counts[t.key] = byTab(t.key).length;
 
   const active = TABS.find((t) => t.key === tab) ?? TABS[0];
-  const items = active.source ? byTab(active.key).filter(match) : [];
+  const raw = active.source ? byTab(active.key).filter(match) : [];
+  // 自建按行业分组：先按行业名，再按公司名
+  const items =
+    active.key === "self"
+      ? raw.slice().sort((a, b) => (a.meta?.industry ?? "其他").localeCompare(b.meta?.industry ?? "其他") || a.name.localeCompare(b.name))
+      : raw;
   const evs = events.items.filter((e) => !q || e.name.toLowerCase().includes(q.toLowerCase()));
   const closedCount = byTab("butian").filter((p) => p.status === "closed").length;
 
@@ -249,20 +255,24 @@ export default function SrcIntel() {
           </p>
         ) : (
           <ul className="divide-y divide-line">
-            {items.map((p) => {
+            {items.map((p, i) => {
               const rw = rewardText(p.reward_min, p.reward_max);
               const intro = p.meta?.introduce ?? "";
+              const ind = p.meta?.industry ?? "其他";
+              const prevInd = i > 0 ? items[i - 1].meta?.industry ?? "其他" : "";
+              const showHeader = active.key === "self" && ind !== prevInd;
               return (
-                <li key={`${p.source_key}-${p.external_id}`} className="py-3">
+                <Fragment key={`${p.source_key}-${p.external_id}`}>
+                {showHeader && (
+                  <li className="pt-5 pb-1 text-[12px] font-semibold tracking-wide text-ink-3">{ind}</li>
+                )}
+                <li className="py-3">
                   <div className="flex items-baseline justify-between gap-3">
                     <span className="min-w-0">
                       <a href={p.url ?? "#"} target="_blank" rel="noopener noreferrer" className="text-[14px] font-medium text-ink hover:underline">
                         {p.name}
                       </a>
                       <span className={"ml-1.5 rounded px-1 py-0.5 text-[10.5px] " + statusClass(p)}>{statusText(p)}</span>
-                      {p.meta?.pausedToday && (
-                        <span className="ml-1 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-3">今日暂停</span>
-                      )}
                     </span>
                     {rw && <span className="shrink-0 text-[12px] text-ink-3">{rw}</span>}
                   </div>
@@ -271,6 +281,7 @@ export default function SrcIntel() {
                     <div className="mt-0.5 text-[11.5px] text-ink-3">平台更新于 {p.meta.changeTime}</div>
                   )}
                 </li>
+                </Fragment>
               );
             })}
           </ul>

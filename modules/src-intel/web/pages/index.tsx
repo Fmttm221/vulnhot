@@ -17,6 +17,7 @@ interface ProjectMeta {
   testWindow?: { status?: string; enabled?: number; start?: string; end?: string } | null;
   hosted?: string | null;
   pausedToday?: boolean;
+  lastOpenAt?: string | null;
   origin?: string | null;
   title?: string | null;
 }
@@ -99,7 +100,7 @@ function rank(p: Project): number {
 
 /** 活跃度：平台侧最近更新时间 > 我们自己检测到的变更时间 > 首次收录时间 */
 function activity(p: Project): string {
-  return (p.meta?.changeTime ?? p.changed_at ?? p.first_seen ?? "").replace(" ", "T");
+  return (p.meta?.changeTime ?? p.meta?.lastOpenAt ?? p.changed_at ?? p.first_seen ?? "").replace(" ", "T");
 }
 
 function statusText(p: Project): string {
@@ -220,7 +221,7 @@ export default function SrcIntel() {
             <p className="mt-6 text-[13px] text-ink-3">还没有变化记录。每次同步会把新增、下线、状态或赏金变动记在这里。</p>
           ) : (
             <ul className="divide-y divide-line">
-              {evs.slice(0, 60).map((e) => {
+              {evs.slice(0, 30).map((e) => {
                 const summary = changeSummary(e);
                 return (
                   <li key={e.id} className="py-3">
@@ -261,9 +262,6 @@ export default function SrcIntel() {
                       <span className={"ml-1.5 rounded px-1 py-0.5 text-[10.5px] " + statusClass(p)}>{statusText(p)}</span>
                       {p.meta?.pausedToday && (
                         <span className="ml-1 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-3">今日暂停</span>
-                      )}
-                      {p.meta?.hosted && (
-                        <span className="ml-1 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-3">托管·{p.meta.hosted}</span>
                       )}
                     </span>
                     {rw && <span className="shrink-0 text-[12px] text-ink-3">{rw}</span>}

@@ -131,11 +131,14 @@ const vulboxSrc: Adapter = {
         try {
           const res = await fetch(it.url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(12_000) });
           const html = await res.text();
-          if (html.includes("暂停中")) {
-            // 盒子上的项目早开晚关，切换极频繁：只记「今天暂停」，状态仍是收录中
-            out.push({ ...it, status: "open", meta: { ...(it.meta ?? {}), pausedToday: true } });
-            continue;
-          }
+          const paused = html.includes("暂停中");
+          const at = new Date().toISOString();
+          out.push({
+            ...it,
+            status: paused ? "closed" : "open",
+            meta: { ...(it.meta ?? {}), probeAt: at, pausedToday: paused, ...(paused ? {} : { lastOpenAt: at }) },
+          });
+          if (paused) continue;
         } catch {
           /* 页面打不开就按列表状态走 */
         }
@@ -188,7 +191,7 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
 
   for (const it of items) {
     const [prev] = await sql<{ id: number; name: string; reward_min: number | null; reward_max: number | null; status: string }[]>`
-      SELECT id, name, reward_min, reward_max, status FROM src_projects
+      SELECT id, name, reward_min, reward_max, status, meta FROM src_projects
       WHERE source_key = ${a.key} AND external_id = ${it.id}`;
     if (!prev) {
       const [row] = await sql<{ id: number }[]>`
@@ -200,6 +203,12 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
       added += 1;
       continue;
     }
+    // 盒子项目一天开关多次：只要今天任一探测点看到开着，就一直算收录中，永不回落到暂停
+    if (a.key === "vulbox-src" && prev.status === "open" && (it.status ?? "open") === "closed") {
+      it.status = "open";
+      it.meta = { ...(it.meta ?? {}), lastOpenAt: (prev.meta as any)?.lastOpenAt ?? (prev.meta as any)?.probeAt ?? null };
+    }
+
     const differs =
       prev.name !== it.name ||
       (a.key !== "vulbox-src" && prev.status !== (it.status ?? "open")) ||
@@ -247,8 +256,11 @@ export async function syncAll(): Promise<Record<string, unknown>> {
 export const srcIntelServer = defineServerModule({
   name: "src-intel",
   schedules: [
-    // 每天 09:05 跑一次：平台项目列表不是实时数据，固定时间扫一遍就够。
-    { name: "src-intel.sync", cron: "5 9 * * *", missed: "once", run: async () => syncAll() },
+    // 补天：专属 SRC 变动慢，每天 09:05 扫一次就够。
+    { name: "src-intel.sync.butian", cron: "5 9 * * *", missed: "once", run: async () => ({ butian: await syncAdapter(butianExclusive) }) },
+    // 漏洞盒子：项目早上开、中午可能就关，只在 09:00 和 15:00 两个点各看一次；
+    // 任一时刻开着就算收录中（syncAdapter 里「只升不降」），晚上开关不管。
+    { name: "src-intel.sync.vulbox", cron: "0 9,15 * * *", missed: "skip", run: async () => ({ vulbox: await syncAdapter(vulboxSrc) }) },
   ],
   http: (app: FastifyInstance) => {
     // 手工触发一次同步（运维用）：带 x-ingest-token 头，值取自 INGEST_TOKEN。

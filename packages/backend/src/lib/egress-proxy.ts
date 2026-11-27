@@ -42,6 +42,11 @@ class PinnedProxyClient extends Client {
 }
 
 export function createEgressProxy(proxyUrl: string, resolve: Resolve, factory?: Agent.Options["factory"]): ProxyAgent {
+  // 部分部署（如本机 mihomo 规则分流）按域名决定走向；把 CONNECT 目标钉成 IP 会让代理
+  // 只能按 IP 匹配规则，境外直连的站点因此超时。这类部署用 EGRESS_PROXY_PIN_DNS=0 关掉钉死。
+  if (process.env.EGRESS_PROXY_PIN_DNS === "0") {
+    return new ProxyAgent({ uri: proxyUrl, ...OUTBOUND_HTTP_OPTIONS, proxyTls: OUTBOUND_HTTP_OPTIONS, proxyTunnel: true, factory });
+  }
   return new ProxyAgent({ uri: proxyUrl, ...OUTBOUND_HTTP_OPTIONS, proxyTls: OUTBOUND_HTTP_OPTIONS,
     proxyTunnel: true, factory, clientFactory: (origin, options) => new PinnedProxyClient(origin, options, resolve) });
 }

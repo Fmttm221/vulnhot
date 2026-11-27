@@ -316,7 +316,6 @@ export const DEPLOYMENT = {
     "openssl-library.org",
     "patchstack.com",
     "portswigger.net",
-    "projectdiscovery.io",
     "research.checkpoint.com",
     "risky.biz",
     "securelist.com",

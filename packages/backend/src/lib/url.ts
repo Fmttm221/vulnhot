@@ -1,5 +1,5 @@
 // URL normalisation for material identity, and the fetcher's network guard.
-import { lookup } from "node:dns/promises";
+import { lookup, Resolver } from "node:dns/promises";
 import net from "node:net";
 
 const TRACKING_PARAMS = /^(utm_[a-z]+|spm|from|ref|ref_src|ref_url|source|share_source|share_token|fbclid|gclid|igshid|mc_cid|mc_eid|_hsenc|_hsmi|scene|chksm|sessionid|srcid|clicktime|enterid|mkt_tok)$/i;
@@ -181,7 +181,7 @@ export async function assertPublicUrl(url: string, allowPrivate = false, resolve
   const listed = privateHosts.includes(host);
   if (!listed && blockedHostname(host)) throw new Error(`Blocked host ${host}`);
   const literal = net.isIP(host) !== 0;
-  const addresses = literal ? [{ address: host }] : resolve ? (await resolve(host)).map((address) => ({ address })) : await lookup(host, { all: true });
+  const addresses = literal ? [{ address: host }] : resolve ? (await resolve(host)).map((address) => ({ address })) : await resolveHostWithFallback(host, 0);
   if (addresses.length === 0) throw new Error(`No address for ${host}`);
   for (const { address } of addresses) {
     if (refusedAddress(address, listed)) throw new Error(`Blocked private address for ${host}`);
@@ -196,6 +196,43 @@ type LookupCallback = (err: NodeJS.ErrnoException | null, address: string | Arra
  * it closes the gap between the URL check and the connection (DNS rebinding). `privateHosts` as in
  * assertPublicUrl.
  */
+
+// Termux/Android 的系统解析器会整片失效（getaddrinfo ENOTFOUND），但公共 DNS 仍可用。
+// 采集器的直连路径（.cn、私有源）都走 guardedLookup，这里补一层公共 DNS 回落。
+const ALT_DNS_SERVERS = (process.env.DNS_SERVERS ?? "1.1.1.1,8.8.8.8")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+// 必须在模块初始化时一次性设定：并发解析中调用 setServers 会抛
+// "c-ares failed to set servers: There are pending queries."
+const altResolver = new Resolver();
+altResolver.setServers(ALT_DNS_SERVERS);
+
+async function resolveHostWithFallback(
+  hostname: string,
+  family: number,
+): Promise<{ address: string; family: number }[]> {
+  // 先问公共 DNS：系统解析器在部分环境会卡十几秒才返回 ENOTFOUND，把 20s 的抓取超时直接吃满。
+  const out: { address: string; family: number }[] = [];
+  // A 和 AAAA 要分开 try：只查 AAAA 的域名会抛 ENODATA，一起 catch 会把 A 记录也丢掉。
+  if (family !== 4) {
+    try {
+      out.push(...(await altResolver.resolve6(hostname)).map((address) => ({ address, family: 6 })));
+    } catch {
+      // 没有 AAAA 记录
+    }
+  }
+  if (family !== 6) {
+    try {
+      out.push(...(await altResolver.resolve4(hostname)).map((address) => ({ address, family: 4 })));
+    } catch {
+      // 没有 A 记录，交给系统解析器兜底
+    }
+  }
+  if (out.length > 0) return out;
+  return await lookup(hostname, { all: true, family });
+}
+
 export function guardedLookup(hostname: string, options: { all?: boolean; family?: number } | number, callback: LookupCallback, privateHosts: readonly string[] = []): void {
   const opts = typeof options === "number" ? { family: options } : options;
   const listed = privateHosts.includes(hostname.toLowerCase());
@@ -203,7 +240,7 @@ export function guardedLookup(hostname: string, options: { all?: boolean; family
     callback(Object.assign(new Error(`Blocked host ${hostname}`), { code: "EBLOCKED" }), opts.all ? [] : "", 0);
     return;
   }
-  lookup(hostname, { all: true, family: opts.family ?? 0 }).then(
+  resolveHostWithFallback(hostname, opts.family ?? 0).then(
     (list) => {
       const bad = list.find((a) => refusedAddress(a.address, listed));
       if (bad || list.length === 0) {

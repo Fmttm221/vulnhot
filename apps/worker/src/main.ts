@@ -13,7 +13,7 @@ import { registerPublicationJobs } from "@aihot/backend/jobs/publication";
 import { registerSchedules } from "./schedules.ts";
 import { ensureContentTargets } from "@aihot/backend/notify/deliver";
 import { startHeartbeat } from "@aihot/backend/operations/heartbeat";
-import { installDnsDispatcher } from "./dns.ts";
+import { installDnsDispatcher } from "../../../packages/backend/src/lib/dns-dispatcher.mjs";
 
 installDnsDispatcher();
 installModules(SERVER_MODULES);

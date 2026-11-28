@@ -18,6 +18,9 @@ interface ProjectMeta {
   testWindow?: { status?: string; enabled?: number; start?: string; end?: string } | null;
   hosted?: string | null;
   pausedToday?: boolean;
+  pausedDays?: number;
+  pausedSince?: string | null;
+  longPaused?: boolean;
   lastOpenAt?: string | null;
   origin?: string | null;
   title?: string | null;
@@ -94,7 +97,7 @@ function rewardText(min: number | null, max: number | null): string | null {
 
 /** 0=收录中 1=待确认 2=连不上 3=已关闭：越小越靠前 */
 function rank(p: Project): number {
-  if (p.status === "open") return 0;
+  if (p.status === "open") return p.meta?.pausedToday ? 1.5 : 0;
   if (p.status === "suspect") return 1;
   if (p.status === "unknown") return 2;
   return 3;
@@ -106,7 +109,7 @@ function activity(p: Project): string {
 }
 
 function statusText(p: Project): string {
-  if (p.status === "closed") return "已关闭";
+  if (p.status === "closed") return p.meta?.pausedToday ? "暂停中" : "已关闭";
   if (p.status === "gone") return "已下架";
   if (p.status === "suspect") return "待确认";
   if (p.status === "unknown") return "连不上";

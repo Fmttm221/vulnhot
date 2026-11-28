@@ -113,8 +113,8 @@ const vulboxSrc: Adapter = {
         url: String(it.task_website || `https://${it.src_url}`),
         rewardMin: num(lo),
         rewardMax: num(hi),
-        status: "open",
-        statusText: "收录中",
+        status: Number(it.status ?? it.task_status ?? 0) === 0 ? "open" : "closed",
+        statusText: Number(it.status ?? it.task_status ?? 0) === 0 ? "收录中" : "暂停中",
         meta: {
           introduce: it.task_desc ?? null,
           difficulty: it.difficulty_name ?? null,
@@ -125,32 +125,12 @@ const vulboxSrc: Adapter = {
       };
     });
   },
-  enrich: async (items) => {
-    // 每个 SRC 页面上如果印着「暂停中」，就把这个项目标成已关闭
-    const out: Item[] = [];
-    for (const it of items) {
-      if (it.url) {
-        try {
-          const res = await fetch(it.url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(12_000) });
-          const html = await res.text();
-          // 盒子页面上的「暂停中」可能是别的项目的角标，交给模型按整页文字判断
-          const j = await judgePause(String(it.name ?? ""), it.url ?? "", html.slice(0, 40_000));
-          const paused = j?.paused ?? html.includes("暂停中");
-          const at = new Date().toISOString();
-          out.push({
-            ...it,
-            status: paused ? "closed" : "open",
-            meta: { ...(it.meta ?? {}), probeAt: at, pausedToday: paused, ...(paused ? {} : { lastOpenAt: at }) },
-          });
-          if (paused) continue;
-        } catch {
-          /* 页面打不开就按列表状态走 */
-        }
-      }
-      out.push(it);
-    }
-    return out;
-  },
+  // 状态完全以漏洞盒子列表接口的 task_status 为准（0=收录中，1=暂停）；
+  // 不再逐个探测厂商官网——官网能打开不等于平台侧在收漏洞（亿咖通、星纪魅族就是反例）。
+  enrich: async (items) => items.map((it) => ({
+    ...it,
+    meta: { ...(it.meta ?? {}), probeAt: new Date().toISOString(), statusSource: "vulbox-list" },
+  })),
 };
 
 export const ADAPTERS: readonly Adapter[] = [butianExclusive, vulboxSrc];
@@ -207,10 +187,21 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
       added += 1;
       continue;
     }
-    // 盒子项目一天开关多次：只要今天任一探测点看到开着，就一直算收录中，永不回落到暂停
-    if (a.key === "vulbox-src" && prev.status === "open" && (it.status ?? "open") === "closed") {
-      it.status = "open";
-      it.meta = { ...(it.meta ?? {}), lastOpenAt: (prev.meta as any)?.lastOpenAt ?? (prev.meta as any)?.probeAt ?? null };
+    // 规则（用户口径）：当天 9:00 / 15:00 任一次查到「开启」即保持收录中；两次都查到暂停才算暂停。
+    if (a.key === "vulbox-src") {
+      const pm = (prev.meta as any) ?? {};
+      const today = new Date().toISOString().slice(0, 10);
+      const apiOpen = (it.status ?? "open") === "open";
+      if (apiOpen) {
+        it.status = "open";
+        it.meta = { ...(it.meta ?? {}), pausedToday: false, lastOpenDay: today,
+                    lastOpenAt: new Date().toISOString() };
+      } else {
+        const openToday = pm.lastOpenDay === today;
+        it.status = openToday ? "open" : "closed";
+        it.meta = { ...(it.meta ?? {}), pausedToday: !openToday, lastOpenDay: pm.lastOpenDay ?? null,
+                    lastOpenAt: pm.lastOpenAt ?? null };
+      }
     }
 
     const differs =

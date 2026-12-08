@@ -1,11 +1,13 @@
 // Production web server: built client assets, the shared redirect table and SSR. Api-owned paths are
 // proxied to the api process, so one port serves the whole site; a reverse proxy in front may also send
 // them to the api directly.
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from "node:zlib";
 import { createRequestListener } from "@react-router/node";
 import type { ServerBuild } from "react-router";
 import { isApiOwned, resolveRedirect } from "@aihot/contracts/http-policy";
@@ -122,11 +124,136 @@ const server = createServer((req, res) => {
   });
 });
 
+const PAGE_CACHE_ENABLED =
+  process.env.WEB_PAGE_CACHE !== "false" &&
+  (process.env.WEB_PAGE_CACHE === "true" || process.env.NODE_ENV === "production");
+const PAGE_CACHE_MAX_ENTRIES = 160;
+const PAGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const PAGE_CACHE_MAX_ENTRY_BYTES = 2 * 1024 * 1024;
+
+interface PageCacheEntry {
+  contentType: string;
+  xAccelExpires: string;
+  expiresAt: number;
+  ttlMs: number;
+  etag: string;
+  raw: Buffer;
+  gzip: Buffer | null;
+  br: Buffer | null;
+  sizeBytes: number;
+}
+
+const pageCache = new Map<string, PageCacheEntry>();
+let pageCacheBytes = 0;
+const pageInFlight = new Map<string, Promise<PageCacheEntry | null>>();
+const pageRefreshing = new Set<string>();
+let boundPort = PORT;
+
+function evictPageCache(key: string): void {
+  const existing = pageCache.get(key);
+  if (!existing) return;
+  pageCache.delete(key);
+  pageCacheBytes -= existing.sizeBytes;
+}
+
+function putPageCache(key: string, entry: PageCacheEntry): void {
+  evictPageCache(key);
+  if (entry.sizeBytes > PAGE_CACHE_MAX_BYTES / 2) return;
+  while (pageCache.size >= PAGE_CACHE_MAX_ENTRIES || pageCacheBytes + entry.sizeBytes > PAGE_CACHE_MAX_BYTES) {
+    const oldest = pageCache.keys().next().value;
+    if (oldest === undefined) break;
+    evictPageCache(oldest);
+  }
+  pageCache.set(key, entry);
+  pageCacheBytes += entry.sizeBytes;
+}
+
+function etagMatchesHeader(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  const strip = (tag: string) => tag.trim().replace(/^W\//, "");
+  return raw.split(",").some((tag) => tag.trim() === "*" || strip(tag) === strip(etag));
+}
+
+function triggerBackgroundRefresh(cacheKey: string): void {
+  if (pageRefreshing.has(cacheKey) || !boundPort) return;
+  pageRefreshing.add(cacheKey);
+  fetch(`http://127.0.0.1:${boundPort}${cacheKey}`, {
+    headers: { "x-cache-refresh": "1" },
+    signal: AbortSignal.timeout(10_000),
+  })
+    .then((r) => r.arrayBuffer())
+    .catch(() => {})
+    .finally(() => {
+      pageRefreshing.delete(cacheKey);
+    });
+}
+
+function sendCachedPage(
+  req: import("node:http").IncomingMessage,
+  res: import("node:http").ServerResponse,
+  cacheKey: string,
+  entry: PageCacheEntry,
+): boolean {
+  const now = Date.now();
+  const seconds = Math.floor((entry.expiresAt - now) / 1000);
+  if (seconds <= 0) {
+    evictPageCache(cacheKey);
+    return false;
+  }
+  // Touch LRU order.
+  pageCache.delete(cacheKey);
+  pageCache.set(cacheKey, entry);
+
+  // Proactively refresh in the background once 75% of TTL has elapsed.
+  if (entry.expiresAt - now < entry.ttlMs * 0.25) triggerBackgroundRefresh(cacheKey);
+
+  res.setHeader("Date", new Date(now).toUTCString());
+  res.setHeader("ETag", entry.etag);
+  res.setHeader("Vary", "Accept-Encoding");
+  res.setHeader("X-Page-Cache", "HIT");
+  res.setHeader("X-Accel-Expires", entry.xAccelExpires);
+  res.setHeader(
+    "Cache-Control",
+    `public, max-age=${Math.min(seconds, BROWSER_MAX_SECONDS)}, s-maxage=${seconds}, must-revalidate`,
+  );
+
+  if (etagMatchesHeader(req.headers["if-none-match"], entry.etag)) {
+    res.writeHead(304);
+    res.end();
+    return true;
+  }
+
+  const accept = String(req.headers["accept-encoding"] ?? "");
+  let body = entry.raw;
+  let encoding: string | null = null;
+  if (entry.br && /\bbr\b/i.test(accept)) {
+    body = entry.br;
+    encoding = "br";
+  } else if (entry.gzip && /\bgzip\b/i.test(accept)) {
+    body = entry.gzip;
+    encoding = "gzip";
+  }
+
+  const headers: Record<string, string | number> = {
+    "Content-Type": entry.contentType,
+    "Content-Length": body.byteLength,
+  };
+  if (encoding) headers["Content-Encoding"] = encoding;
+  res.writeHead(200, headers);
+  res.end(req.method === "HEAD" ? undefined : body);
+  return true;
+}
+
 /**
  * The one writer of page response headers: a route only says how long shared caches may keep it (cachedPage, edgeTtl).
  * Public navigation returns all matched loaders, so `_routes` never changes a cached answer.
  */
-function pageResponse(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) {
+function pageResponse(
+  req: import("node:http").IncomingMessage,
+  res: import("node:http").ServerResponse,
+  capture?: { key: string; finish: (entry: PageCacheEntry | null) => void },
+) {
   const target = req.url ?? "/";
   // An origin-form target is a path even when it starts with //, not a new URL authority.
   const url = new URL(target.startsWith("/") ? `http://web.local${target}` : target, "http://web.local");
@@ -136,6 +263,17 @@ function pageResponse(req: import("node:http").IncomingMessage, res: import("nod
     url.searchParams.delete("_routes");
     req.url = url.pathname + url.search;
   }
+
+  let cacheMeta: { contentType: string; xAccelExpires: string; expiresAt: number; ttlMs: number } | null = null;
+  const chunks: Buffer[] = [];
+  let collectedBytes = 0;
+  let overflowed = false;
+  let finished = false;
+  const doneCapture = (entry: PageCacheEntry | null) => {
+    if (finished || !capture) return;
+    finished = true;
+    capture.finish(entry);
+  };
 
   // React Router uses the same route headers for HTML and single-fetch data. Apply the final
   // status here: a route's successful cache policy must never cache its error or action result.
@@ -168,9 +306,82 @@ function pageResponse(req: import("node:http").IncomingMessage, res: import("nod
       res.setHeader("Cache-Control", seconds > 0
         ? `public, max-age=${Math.min(seconds, BROWSER_MAX_SECONDS)}, s-maxage=${seconds}, must-revalidate`
         : "no-cache");
+      if (capture && seconds > 0 && req.method === "GET") {
+        const deadlineSec = expires.startsWith("@") ? Number(expires.slice(1)) : nowSeconds + seconds;
+        cacheMeta = {
+          contentType: String(res.getHeader("Content-Type") ?? "text/html; charset=utf-8"),
+          xAccelExpires: expires,
+          expiresAt: deadlineSec * 1000,
+          ttlMs: seconds * 1000,
+        };
+        res.setHeader("X-Page-Cache", "MISS");
+      }
     }
     return typeof messageOrHeaders === "string" ? writeHead(status, messageOrHeaders) : writeHead(status);
   }) as typeof res.writeHead;
+
+  if (capture) {
+    const collect = (chunk: unknown, encoding?: unknown) => {
+      if (!cacheMeta || overflowed || chunk == null || typeof chunk === "function") return;
+      const buf = typeof chunk === "string"
+        ? Buffer.from(chunk, typeof encoding === "string" ? (encoding as BufferEncoding) : "utf8")
+        : Buffer.isBuffer(chunk)
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+            : null;
+      if (!buf) return;
+      collectedBytes += buf.byteLength;
+      if (collectedBytes > PAGE_CACHE_MAX_ENTRY_BYTES) {
+        overflowed = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(buf);
+    };
+    const origWrite = res.write.bind(res);
+    res.write = ((...args: unknown[]) => {
+      collect(args[0], args[1]);
+      return Reflect.apply(origWrite, res, args);
+    }) as typeof res.write;
+
+    const origEnd = res.end.bind(res);
+    res.end = ((...args: unknown[]) => {
+      collect(args[0], args[1]);
+      if (cacheMeta && !overflowed && chunks.length > 0) {
+        const raw = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+        const canCompress = raw.byteLength >= 1024;
+        const gzip = canCompress ? gzipSync(raw, { level: 5 }) : null;
+        const br = canCompress ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } }) : null;
+        const entry: PageCacheEntry = {
+          contentType: cacheMeta.contentType,
+          xAccelExpires: cacheMeta.xAccelExpires,
+          expiresAt: cacheMeta.expiresAt,
+          ttlMs: cacheMeta.ttlMs,
+          etag: `W/"pg-${createHash("sha256").update(raw).digest("hex").slice(0, 16)}"`,
+          raw,
+          gzip,
+          br,
+          sizeBytes: raw.byteLength + (gzip?.byteLength ?? 0) + (br?.byteLength ?? 0),
+        };
+        putPageCache(capture.key, entry);
+        doneCapture(entry);
+      } else {
+        doneCapture(null);
+      }
+      return Reflect.apply(origEnd, res, args);
+    }) as typeof res.end;
+
+    res.once("close", () => doneCapture(null));
+  }
+}
+
+function canonicalPublicKey(rawUrl: string): string | null {
+  const url = new URL(rawUrl.startsWith("/") ? `http://web.local${rawUrl}` : rawUrl, "http://web.local");
+  const pathname = decodeURIComponent(url.pathname).replace(/\.data$/, "");
+  if (/^\/admin(?:\/|$)/i.test(pathname)) return null;
+  if (url.pathname.endsWith(".data")) url.searchParams.delete("_routes");
+  return url.pathname + url.search;
 }
 
 async function handle(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) {
@@ -197,6 +408,42 @@ async function handle(req: import("node:http").IncomingMessage, res: import("nod
   }
 
   if ((req.method === "GET" || req.method === "HEAD") && pathname.includes(".") && (await serveStatic(pathname, res))) return;
+
+  if (PAGE_CACHE_ENABLED && (req.method === "GET" || req.method === "HEAD")) {
+    const cacheKey = canonicalPublicKey(raw);
+    if (cacheKey) {
+      const addr = req.socket.remoteAddress ?? "";
+      const isRefresh = req.headers["x-cache-refresh"] === "1" && (addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1");
+      if (!isRefresh) {
+        const hit = pageCache.get(cacheKey);
+        if (hit && sendCachedPage(req, res, cacheKey, hit)) return;
+
+        const pending = pageInFlight.get(cacheKey);
+        if (pending) {
+          const entry = await pending;
+          if (entry && sendCachedPage(req, res, cacheKey, entry)) return;
+        }
+      }
+
+      if (req.method === "GET") {
+        let resolveFlight!: (entry: PageCacheEntry | null) => void;
+        const flight = new Promise<PageCacheEntry | null>((resolve) => { resolveFlight = resolve; });
+        if (!isRefresh) pageInFlight.set(cacheKey, flight);
+        const finish = (entry: PageCacheEntry | null) => {
+          if (!isRefresh && pageInFlight.get(cacheKey) === flight) pageInFlight.delete(cacheKey);
+          resolveFlight(entry);
+        };
+        pageResponse(req, res, { key: cacheKey, finish });
+        try {
+          return await ssr(req, res);
+        } catch (error) {
+          finish(null);
+          throw error;
+        }
+      }
+    }
+  }
+
   pageResponse(req, res);
   return ssr(req, res);
 }
@@ -208,6 +455,7 @@ process.on("unhandledRejection", (reason) => {
 server.keepAliveTimeout = 65_000;
 server.listen(PORT, HOST, () => {
   const port = (server.address() as import("node:net").AddressInfo).port;
+  boundPort = port;
   // An ephemeral local site learns its canonical origin only after the listener owns the port.
   if (process.env.SITE_URL) {
     const site = new URL(process.env.SITE_URL);

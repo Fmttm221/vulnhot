@@ -189,17 +189,16 @@ export async function syncPocIndex(): Promise<{ cves: number; artifacts: number;
     meta = {};
   }
 
-  const cves: CveRow[] = [];
-  const artifacts: ArtifactRow[] = [];
-  for (const entry of entries) {
-    const row = toCveRow(entry);
-    if (!row) continue;
-    cves.push(row);
-    artifacts.push(...toArtifacts(entry, meta));
-  }
+  // 按批落库，避免在低内存设备上同时持有 8 万行 CVE 与 14 万行利用条目的双份数组。
+  let cveCount = 0;
+  let artifactCount = 0;
+  let cveBatch: CveRow[] = [];
+  let artBatch: ArtifactRow[] = [];
 
-  for (let i = 0; i < cves.length; i += BATCH) {
-    const batch = cves.slice(i, i + BATCH);
+  const flushCves = async () => {
+    if (!cveBatch.length) return;
+    const batch = cveBatch;
+    cveBatch = [];
     await sql`
       INSERT INTO poc_cve ${sql(batch, "cve_id", "description", "published", "modified", "poc_count",
         "nuclei_count", "msf_count", "edb_count", "vulhub_count", "collection_count")}
@@ -208,7 +207,38 @@ export async function syncPocIndex(): Promise<{ cves: number; artifacts: number;
         poc_count = EXCLUDED.poc_count, nuclei_count = EXCLUDED.nuclei_count, msf_count = EXCLUDED.msf_count,
         edb_count = EXCLUDED.edb_count, vulhub_count = EXCLUDED.vulhub_count,
         collection_count = EXCLUDED.collection_count, synced_at = ${runAt}::timestamptz`;
+  };
+
+  const flushArtifacts = async () => {
+    if (!artBatch.length) return;
+    const batch = artBatch;
+    artBatch = [];
+    await sql`
+      INSERT INTO poc_artifact ${sql(batch, "cve_id", "kind", "url", "name", "stars", "last_push")}
+      ON CONFLICT (cve_id, kind, url) DO UPDATE SET
+        name = EXCLUDED.name, stars = EXCLUDED.stars, last_push = EXCLUDED.last_push,
+        synced_at = ${runAt}::timestamptz`;
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    // 读完即释放原始节点引用，降低 GC 峰值。
+    (entries as Array<IndexEntry | undefined>)[i] = undefined;
+    const row = toCveRow(entry);
+    if (!row) continue;
+    cveCount++;
+    cveBatch.push(row);
+    if (cveBatch.length >= BATCH) await flushCves();
+
+    const arts = toArtifacts(entry, meta);
+    for (const a of arts) {
+      artifactCount++;
+      artBatch.push(a);
+      if (artBatch.length >= BATCH) await flushArtifacts();
+    }
   }
+  await flushCves();
+  await flushArtifacts();
 
   // 最近公开的利用（27 KB，同一轮一起更新）：搜索页在没有输入时按时间列它。
   try {
@@ -222,20 +252,11 @@ export async function syncPocIndex(): Promise<{ cves: number; artifacts: number;
     /* 这一轮拿不到就留着上一轮的列表 */
   }
 
-  for (let i = 0; i < artifacts.length; i += BATCH) {
-    const batch = artifacts.slice(i, i + BATCH);
-    await sql`
-      INSERT INTO poc_artifact ${sql(batch, "cve_id", "kind", "url", "name", "stars", "last_push")}
-      ON CONFLICT (cve_id, kind, url) DO UPDATE SET
-        name = EXCLUDED.name, stars = EXCLUDED.stars, last_push = EXCLUDED.last_push,
-        synced_at = ${runAt}::timestamptz`;
-  }
-
   // 这一轮没见到的行已经下架（或者索引暂时缺了一块）：只有规模看着正常才清，避免一次半截响应把表清空。
-  if (cves.length >= SANE_CVES) {
+  if (cveCount >= SANE_CVES) {
     await sql`DELETE FROM poc_cve WHERE synced_at < ${runAt}::timestamptz`;
     await sql`DELETE FROM poc_artifact WHERE synced_at < ${runAt}::timestamptz`;
   }
 
-  return { cves: cves.length, artifacts: artifacts.length, ms: Date.now() - started };
+  return { cves: cveCount, artifacts: artifactCount, ms: Date.now() - started };
 }

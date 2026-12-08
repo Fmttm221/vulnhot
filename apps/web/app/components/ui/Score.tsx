@@ -1,6 +1,4 @@
-import { t as translate, uiCopy } from "../../lib/i18n";
-import { ITEM_COPY as SOURCE_ITEM_COPY } from "@aihot/site";
-
+import { ITEM_COPY } from "@aihot/site";
 
 /**
  * The AI score as a small pill, tinted by tier instead of drawn as a bar: strong picks (85+) in a wash of
@@ -14,7 +12,6 @@ const TIERS = [
 
 /** The score readers see: none when the site keeps scores from them. */
 export function shownScore(score: number | null): number | null {
-  const ITEM_COPY = uiCopy(SOURCE_ITEM_COPY);
   return ITEM_COPY.showScore ? score : null;
 }
 
@@ -26,13 +23,13 @@ export function ScoreLabel({ score, compact = false }: { score: number | null; c
   const tier = TIERS.find((t) => value >= t.min)!;
   return (
     <span
-      title={translate("AI 评分 {0}/100", [value])}
-      aria-label={translate("AI 评分 {0} 分", [value])}
+      title={`AI 评分 ${value}/100`}
+      aria-label={`AI 评分 ${value} 分`}
       className={`inline-flex h-[20px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 ring-1 ring-inset ${tier.className}`}
     >
       {!compact && (
         <>
-          <span className="text-[11px] font-medium leading-none opacity-80">{translate("AI 评分")}</span>
+          <span className="text-[11px] font-medium leading-none opacity-80">AI 评分</span>
           <span className="h-2.5 w-px bg-current opacity-25" aria-hidden="true" />
         </>
       )}

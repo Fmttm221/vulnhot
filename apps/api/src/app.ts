@@ -16,6 +16,7 @@ import { registerMedia } from "./routes/media.ts";
 import { registerFeeds } from "./routes/feeds.ts";
 import { registerStatic } from "./routes/static.ts";
 import { registerMcp } from "./routes/mcp.ts";
+import { registerApiCache } from "./http/cache.ts";
 import { sendProblem } from "./http/respond.ts";
 
 /** Quiet ordinary access logs, while keeping errors that happen after the route has returned. */
@@ -82,6 +83,8 @@ export async function buildApp(): Promise<FastifyInstance> {
       return reply.code(decision.status).type("text/plain; charset=utf-8").send(decision.status === 410 ? "Gone" : "Not found");
     }
   });
+
+  registerApiCache(app);
 
   app.get("/api/health", async (_req, reply) => {
     const started = performance.now();

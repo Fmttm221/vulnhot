@@ -1,4 +1,3 @@
-import { t as translate } from "@aihot/web/lib/i18n";
 // 文章页上的精读：一段读得懂的短文（段落之间空行，重点用 ==…== 标出来，渲染成站点主题色），
 // 后面跟可执行的自查与处置。数据来自模块接口（页面打开时不联网到外部）；没有精读的条目不占版面。
 import { useEffect, useState } from "react";
@@ -80,8 +79,8 @@ export function BriefBlock({ item }: { item: SiteItemDetail }) {
   return (
     <div className="mt-7 space-y-3">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <div className="text-[12px] font-semibold text-ink-3">{translate("精读")}</div>
-        <div className="text-[11.5px] text-ink-4">{translate("模型依据本条材料生成，未经验证")}</div>
+        <div className="text-[12px] font-semibold text-ink-3">精读</div>
+        <div className="text-[11.5px] text-ink-4">模型依据本条材料生成，未经验证</div>
       </div>
 
       <div className="rounded-card border border-line-soft border-l-2 border-l-accent bg-surface px-4 py-4">
@@ -95,7 +94,7 @@ export function BriefBlock({ item }: { item: SiteItemDetail }) {
 
         {brief.check.length > 0 && (
           <div className="mt-4 border-t border-line-soft pt-3">
-            <div className="text-[14px] font-bold text-ink">{translate("我是否受影响")}</div>
+            <div className="text-[14px] font-bold text-ink">我是否受影响</div>
             <ol className="mt-1.5 space-y-1.5">
               {brief.check.map((step, index) => (
                 <li key={index} className="flex gap-2 text-[14px] leading-[1.75] text-ink-2">
@@ -109,7 +108,7 @@ export function BriefBlock({ item }: { item: SiteItemDetail }) {
 
         {brief.action.length > 0 && (
           <div className="mt-3.5">
-            <div className="text-[14px] font-bold text-ink">{translate("现在该做什么")}</div>
+            <div className="text-[14px] font-bold text-ink">现在该做什么</div>
             <ul className="mt-1.5 space-y-1.5">
               {brief.action.map((step, index) => (
                 <li key={index} className="flex gap-2 text-[14px] leading-[1.75] text-ink-2">

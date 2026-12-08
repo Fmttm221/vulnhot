@@ -24,6 +24,7 @@ interface ProjectMeta {
   lastOpenAt?: string | null;
   origin?: string | null;
   title?: string | null;
+  industry?: string | null;
 }
 
 interface Project {
@@ -74,10 +75,12 @@ export async function loader({ request }: { request: Request }) {
   const tab = url.searchParams.get("tab") ?? "changes";
   const q = (url.searchParams.get("q") ?? "").trim();
   const ind = (url.searchParams.get("ind") ?? "").trim();
-  const projects = await apiGet<{ count: number; items: Project[] }>("/api/site/src-intel/projects", { signal: request.signal })
-    .catch(() => ({ count: 0, items: [] as Project[] }));
-  const events = await apiGet<{ items: EventRow[] }>("/api/site/src-intel/events", { signal: request.signal })
-    .catch(() => ({ items: [] as EventRow[] }));
+  const [projects, events] = await Promise.all([
+    apiGet<{ count: number; items: Project[] }>("/api/site/src-intel/projects", { signal: request.signal })
+      .catch(() => ({ count: 0, items: [] as Project[] })),
+    apiGet<{ items: EventRow[] }>("/api/site/src-intel/events", { signal: request.signal })
+      .catch(() => ({ items: [] as EventRow[] })),
+  ]);
   return cachedPage(120, { tab, q, ind, projects, events });
 }
 

@@ -246,9 +246,9 @@ export default function SrcIntel() {
             name="q"
             defaultValue={q}
             placeholder={`在${active.label}里搜公司名`}
-            className="min-w-0 flex-1 rounded-lg border border-line bg-bg px-3 py-2 text-[13.5px] text-ink placeholder:text-ink-3"
+            className="min-w-0 flex-1 rounded-control border border-line bg-bg px-3 py-2 text-[13.5px] text-ink placeholder:text-ink-3"
           />
-          <button type="submit" className="shrink-0 rounded-lg bg-ink px-3 py-2 text-[13px] text-bg">
+          <button type="submit" className="shrink-0 rounded-control bg-ink px-3 py-2 text-[13px] text-bg">
             搜索
           </button>
         </form>
@@ -266,7 +266,7 @@ export default function SrcIntel() {
                   <li key={e.id} className="py-3">
                     <div className="flex items-baseline justify-between gap-3">
                       <span className="min-w-0">
-                        <span className="mr-1.5 rounded bg-line px-1 py-0.5 text-[10.5px] text-ink-2">{KIND_LABEL[e.kind] ?? e.kind}</span>
+                        <span className="mr-1.5 rounded-mark bg-line px-1 py-0.5 text-[10.5px] text-ink-2">{KIND_LABEL[e.kind] ?? e.kind}</span>
                         <a href={e.url ?? "#"} target="_blank" rel="noopener noreferrer" className="text-[14px] font-medium text-ink hover:underline">
                           {e.name}
                         </a>
@@ -299,7 +299,7 @@ export default function SrcIntel() {
                       <a href={p.url ?? "#"} target="_blank" rel="noopener noreferrer" className="text-[14px] font-medium text-ink hover:underline">
                         {p.name}
                       </a>
-                      <span className={"ml-1.5 rounded px-1 py-0.5 text-[10.5px] " + statusClass(p)}>{statusText(p)}</span>
+                      <span className={"ml-1.5 rounded-mark px-1 py-0.5 text-[10.5px] " + statusClass(p)}>{statusText(p)}</span>
                     </span>
                     {rw && <span className="shrink-0 text-[12px] text-ink-3">{rw}</span>}
                   </div>

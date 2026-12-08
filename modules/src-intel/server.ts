@@ -7,6 +7,7 @@
 // 数据流：适配器 fetch → parse 成统一 Item → upsert src_projects → 与库里的对比
 // 产生 src_events（new / changed / gone）→ 页面与 Agent 只读表，不在读者打开页面时联网。
 import type { FastifyInstance } from "fastify";
+import type { JSONValue } from "postgres";
 import { defineServerModule } from "@aihot/backend/modules";
 import { sql } from "@aihot/backend/db";
 import { judgePause } from "./judge.ts";
@@ -174,16 +175,16 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
   let changed = 0;
 
   for (const it of items) {
-    const [prev] = await sql<{ id: number; name: string; reward_min: number | null; reward_max: number | null; status: string }[]>`
+    const [prev] = await sql<{ id: number; name: string; reward_min: number | null; reward_max: number | null; status: string; meta: Record<string, unknown> | null }[]>`
       SELECT id, name, reward_min, reward_max, status, meta FROM src_projects
       WHERE source_key = ${a.key} AND external_id = ${it.id}`;
     if (!prev) {
       const [row] = await sql<{ id: number }[]>`
         INSERT INTO src_projects (source_key, external_id, name, url, reward_min, reward_max, status, meta, last_seen)
-        VALUES (${a.key}, ${it.id}, ${it.name}, ${it.url ?? null}, ${it.rewardMin ?? null}, ${it.rewardMax ?? null}, ${it.status ?? "open"}, ${sql.json(it.meta ?? {})}, now())
+        VALUES (${a.key}, ${it.id}, ${it.name}, ${it.url ?? null}, ${it.rewardMin ?? null}, ${it.rewardMax ?? null}, ${it.status ?? "open"}, ${sql.json((it.meta ?? {}) as JSONValue)}, now())
         ON CONFLICT (source_key, external_id) DO UPDATE SET last_seen = now()
         RETURNING id`;
-      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${row.id}, 'new', ${sql.json({ name: it.name, reward: [it.rewardMin, it.rewardMax] })})`;
+      await sql`INSERT INTO src_events (project_id, kind, detail) VALUES (${row.id}, 'new', ${sql.json({ name: it.name, reward: [it.rewardMin ?? null, it.rewardMax ?? null] })})`;
       added += 1;
       continue;
     }
@@ -211,7 +212,7 @@ export async function syncAdapter(a: Adapter): Promise<{ source: string; total: 
       Number(prev.reward_max ?? 0) !== Number(it.rewardMax ?? 0);
     await sql`UPDATE src_projects SET name = ${it.name}, url = ${it.url ?? null},
                 reward_min = ${it.rewardMin ?? null}, reward_max = ${it.rewardMax ?? null},
-                status = ${it.status ?? "open"}, meta = ${sql.json(it.meta ?? {})}, last_seen = now(),
+                status = ${it.status ?? "open"}, meta = ${sql.json((it.meta ?? {}) as JSONValue)}, last_seen = now(),
                 changed_at = CASE WHEN ${differs} THEN now() ELSE changed_at END
               WHERE id = ${prev.id}`;
     // 盒子项目每天开关，这类抖动不算「变化」，不写事件

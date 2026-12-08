@@ -21,6 +21,7 @@ COPY modules/vulnhot-themes/package.json modules/vulnhot-themes/
 COPY modules/vuln-pocs/package.json modules/vuln-pocs/
 COPY modules/vuln-signals/package.json modules/vuln-signals/
 COPY modules/vuln-brief/package.json modules/vuln-brief/
+COPY modules/src-intel/package.json modules/src-intel/
 RUN npm ci --no-audit --no-fund ${NPM_REGISTRY:+--registry=$NPM_REGISTRY}
 COPY . .
 RUN npm run build -w @aihot/web && npm prune --omit=dev --no-audit --no-fund

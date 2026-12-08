@@ -2,6 +2,7 @@
 // 与主编排（packages/backend/src/editorial/*）同一套约定：chatJson + 结构化 schema + temperature 0。
 // 不做每日预算上限——判定错一条的代价（漏一个 SRC / 误关一个在开的 SRC）比几厘钱贵得多。
 import { z } from "zod";
+import { beijingDate } from "@aihot/contracts/time";
 import { chatJson } from "@aihot/backend/providers/llm";
 
 /** 只把可见文字交给模型：去掉 script/style/标签，压缩空白。 */
@@ -52,7 +53,7 @@ export async function judgePause(
 必须先把公告里的日期区间和"今天"比较：区间已经结束（例如"8月14日到8月31日维护"而今天是 11 月）→ 一律 false。
 以下都不算：暂停某一条业务线/某个域名、临时维护若干天且已结束、停止收录低危、停止接收某一类漏洞、协议里的"停止使用"。
 看不出当前状态时 paused 给 "unsure"。`,
-      user: `今天：${new Date().toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai" })}\nSRC：${name}\nURL：${url}\n页面文字（截断）：\n${htmlToText(text).slice(0, 4000)}`,
+      user: `今天：${beijingDate(new Date())}\nSRC：${name}\nURL：${url}\n页面文字（截断）：\n${htmlToText(text).slice(0, 4000)}`,
       schema: PauseSchema,
       temperature: 0,
       maxTokens: 900,

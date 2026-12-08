@@ -83,7 +83,7 @@ jobs:
         run: |
           set +e
           log="$RUNNER_TEMP/web-tests.log"
-          node --test apps/web/tests/*.test.ts > "$log" 2>&1
+          node --test --test-concurrency=2 apps/web/tests/*.test.ts > "$log" 2>&1
           status=$?
           if [ "$status" -ne 0 ]; then
             summary="$RUNNER_TEMP/web-tests-summary.txt"
